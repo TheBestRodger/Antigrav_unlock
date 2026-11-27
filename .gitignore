@@ -1,6 +1,7 @@
 # Allow only the crate, its Windows helpers and its tests.
 *
 !/.gitignore
+!/README.md
 !/Cargo.toml
 !/Cargo.lock
 !/src/
