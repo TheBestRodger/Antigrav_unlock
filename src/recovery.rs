@@ -1,0 +1,515 @@
+//! Verified, create-once recovery record shared by both file formats.
+use crate::{effects, installations::check_target};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAGIC: &[u8] = b"AG-RECOVERY-v1\0";
+const HASH_LEN: usize = 32;
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const REPARSE_POINT: u32 = 0x400;
+
+// Hold the directories without FILE_SHARE_DELETE in parent-first order. An
+// updater cannot substitute a junction between validation and a path operation.
+fn hold_parents(root: &Path, target: &Path) -> io::Result<Vec<File>> {
+    check_target(root, target)?;
+    let mut parents: Vec<_> = target
+        .ancestors()
+        .skip(1)
+        .filter(|p| p.parent().is_some())
+        .collect();
+    parents.reverse();
+    let mut guards = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let f = OpenOptions::new()
+            .access_mode(0x81) // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
+            .share_mode(3) // read and write
+            .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+            .open(parent)
+            .map_err(|e| crate::installations::path_error(parent, e))?;
+        let meta = f.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}: каталог был заменён или содержит ссылку",
+                    parent.display()
+                ),
+            ));
+        }
+        guards.push(f);
+    }
+    Ok(guards)
+}
+
+pub fn backup_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push(".ag_backup");
+    PathBuf::from(name)
+}
+
+fn sha256(bytes: &[u8]) -> io::Result<[u8; HASH_LEN]> {
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptHashCertificate2(
+            algorithm: *const u16,
+            flags: u32,
+            reserved: *mut (),
+            input: *const u8,
+            length: u32,
+            digest: *mut u8,
+            digest_len: *mut u32,
+        ) -> i32;
+    }
+    let length = u32::try_from(bytes.len()).map_err(|_| io::Error::other("файл больше 4 ГБ"))?;
+    let algorithm = [83u16, 72, 65, 50, 53, 54, 0]; // L"SHA256"
+    let mut digest = [0; HASH_LEN];
+    let mut digest_len = HASH_LEN as u32;
+    // Pointers refer to live slices of the sizes passed to the Windows API.
+    let ok = unsafe {
+        CryptHashCertificate2(
+            algorithm.as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            bytes.as_ptr(),
+            length,
+            digest.as_mut_ptr(),
+            &mut digest_len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if digest_len != HASH_LEN as u32 {
+        return Err(io::Error::other("неполный SHA-256"));
+    }
+    Ok(digest)
+}
+
+struct Record<'a> {
+    original: &'a [u8],
+    result_hash: &'a [u8],
+}
+
+fn conflict(path: &Path, detail: &str) -> String {
+    format!(
+        "{}: конфликт восстановления ({detail}). Файл и резервная копия сохранены.",
+        path.display()
+    )
+}
+
+fn parse<'a>(path: &Path, data: &'a [u8]) -> Result<Record<'a>, String> {
+    let header_len = MAGIC.len() + HASH_LEN * 2;
+    if !data.starts_with(MAGIC) || data.len() < header_len {
+        return Err(conflict(path, "устаревшая или неполная резервная копия"));
+    }
+    let (header, original) = data.split_at(header_len);
+    let (original_hash, result_hash) = header[MAGIC.len()..].split_at(HASH_LEN);
+    if sha256(original).map_err(|e| format!("SHA-256 {}: {e}", path.display()))? != original_hash {
+        return Err(conflict(path, "SHA-256 резервной копии не совпал"));
+    }
+    Ok(Record {
+        original,
+        result_hash,
+    })
+}
+
+/// Pure with respect to files and system state; also used by read-only preview.
+pub fn check_backup(path: &Path, current: &[u8], backup: &[u8]) -> Result<(), String> {
+    let record = parse(path, backup)?;
+    if current != record.original
+        && sha256(current).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?
+            != record.result_hash
+    {
+        return Err(conflict(path, "текущее содержимое изменилось после записи"));
+    }
+    Ok(())
+}
+
+pub fn validate_existing(root: &Path, path: &Path, current: &[u8]) -> Result<(), String> {
+    let bak = backup_path(path);
+    check_target(root, &bak).map_err(|e| format!("проверка {}: {e}", bak.display()))?;
+    match fs::read(&bak) {
+        Ok(bytes) => check_backup(path, current, &bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("чтение {}: {e}", bak.display())),
+    }
+}
+
+// Hold a read handle denying writers and renames during comparison. The
+// publication rename itself requires closing that handle on Windows.
+fn verified_target(path: &Path, expected: &[u8]) -> io::Result<File> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & REPARSE_POINT != 0 || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "вместо цели обнаружена ссылка или каталог",
+        ));
+    }
+    let changed =
+        || io::Error::other("конфликт: файл изменился перед заменой или завершением отката");
+    if metadata.len() != expected.len() as u64 {
+        return Err(changed());
+    }
+    let mut buf = vec![0; 64 * 1024];
+    for part in expected.chunks(buf.len()) {
+        file.read_exact(&mut buf[..part.len()])?;
+        if &buf[..part.len()] != part {
+            return Err(changed());
+        }
+    }
+    Ok(file)
+}
+
+// The caller owns this newly created file. Only this successful open allows
+// it to remove the stage after an error. A colliding existing file is untouched.
+fn write_stage(
+    root: &Path,
+    path: &Path,
+    expected: &[u8],
+    write: impl FnOnce(&mut File, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(
+        ".{}.{}.agtmp",
+        std::process::id(),
+        NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let stage = PathBuf::from(name);
+    check_target(root, &stage)?;
+    let mut f = effects::create_new(&stage, OpenOptions::new().write(true).share_mode(0))?;
+    let written = write(&mut f, &stage).and_then(|()| {
+        effects::check("sync", &stage)?;
+        f.sync_all()
+    });
+    drop(f);
+    let committed = written.and_then(|()| {
+        check_target(root, path)?;
+        let current = verified_target(path, expected)?;
+        check_target(root, &stage)?;
+        effects::check("rename", path)?;
+        drop(current);
+        fs::rename(&stage, path)
+    });
+    if let Err(cause) = committed {
+        let cleanup = check_target(root, &stage).and_then(|()| effects::remove_file(&stage));
+        if let Err(e) = cleanup {
+            return Err(io::Error::new(
+                cause.kind(),
+                format!("{cause}; удалить {}: {e}", stage.display()),
+            ));
+        }
+        return Err(cause);
+    }
+    Ok(())
+}
+
+fn replace(root: &Path, path: &Path, expected: &[u8], next: &[u8]) -> Result<(), String> {
+    write_stage(root, path, expected, |f, stage| {
+        effects::check("write", stage)?;
+        f.write_all(next)
+    })
+    .map_err(|e| format!("замена {}: {e}. Резервная копия сохранена.", path.display()))
+}
+
+fn read_record(file: &mut File, path: &Path) -> Result<Vec<u8>, String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("проверка {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+        return Err(conflict(
+            path,
+            "вместо обычной копии обнаружена ссылка или каталог",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("чтение {}: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+pub fn apply(root: &Path, path: &Path, original: &[u8], result: &[u8]) -> Result<(), String> {
+    let bak = backup_path(path);
+    let _parents =
+        hold_parents(root, path).map_err(|e| format!("проверка {}: {e}", path.display()))?;
+    check_target(root, &bak).map_err(|e| format!("проверка {}: {e}", bak.display()))?;
+    let result_hash = sha256(result).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?;
+    let _locked_record =
+        match effects::create_new(&bak, OpenOptions::new().write(true).share_mode(0)) {
+            Ok(mut f) => {
+                let original_hash =
+                    sha256(original).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?;
+                for part in [MAGIC, &original_hash, &result_hash, original] {
+                    effects::check("write", &bak)
+                        .and_then(|()| f.write_all(part))
+                        .map_err(|e| format!("запись {}: {e}. Цель не заменена.", bak.display()))?;
+                }
+                effects::check("sync", &bak)
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| format!("сохранение {}: {e}. Цель не заменена.", bak.display()))?;
+                f
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .custom_flags(OPEN_REPARSE_POINT)
+                    .open(&bak)
+                    .map_err(|e| format!("чтение {}: {e}", bak.display()))?;
+                let bytes = read_record(&mut f, &bak)?;
+                let record = parse(&bak, &bytes)?;
+                if record.original != original || record.result_hash != result_hash {
+                    return Err(conflict(
+                        path,
+                        "существующая копия относится к другому содержимому",
+                    ));
+                }
+                f
+            }
+            Err(e) => return Err(format!("создание {}: {e}", bak.display())),
+        };
+    replace(root, path, original, result)
+}
+
+// Mark this exact, still exclusively open recovery record for deletion on close.
+fn retire(file: &File, path: &Path) -> io::Result<()> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            data: *const u8,
+            size: u32,
+        ) -> i32;
+    }
+    effects::check("remove", path)?;
+    let delete = 1u8;
+    let ok = unsafe { SetFileInformationByHandle(file.as_raw_handle(), 4, &delete, 1) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// True when a verified record was restored or an interrupted write finalized.
+pub fn restore(root: &Path, path: &Path, current: &[u8]) -> Result<bool, String> {
+    let bak = backup_path(path);
+    let _parents =
+        hold_parents(root, path).map_err(|e| format!("проверка {}: {e}", path.display()))?;
+    check_target(root, &bak).map_err(|e| format!("проверка {}: {e}", bak.display()))?;
+    const READ_DELETE: u32 = 0x8000_0000 | 0x0001_0000;
+    effects::check("open for removal", &bak)
+        .map_err(|e| format!("открытие {}: {e}", bak.display()))?;
+    let mut f = match OpenOptions::new()
+        .access_mode(READ_DELETE)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(&bak)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("открытие {} для отката: {e}", bak.display())),
+    };
+    let bytes = read_record(&mut f, &bak)?;
+    let record = parse(&bak, &bytes)?;
+    if current != record.original {
+        if sha256(current).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?
+            != record.result_hash
+        {
+            return Err(conflict(
+                path,
+                "файл обновлён, SHA-256 результата не совпал",
+            ));
+        }
+        replace(root, path, current, record.original)?;
+    }
+    // Keep the restored file pinned until its recovery record is retired.
+    let _current = verified_target(path, record.original).map_err(|e| {
+        format!(
+            "завершение отката {}: {e}. Копия сохранена.",
+            path.display()
+        )
+    })?;
+    retire(&f, &bak).map_err(|e| {
+        format!(
+            "{} восстановлен; удалить {}: {e}",
+            path.display(),
+            bak.display()
+        )
+    })?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let id = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("ag-recovery-{}-{id}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Only the directory successfully created by this fixture is owned.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sha256_known_vector() {
+        let digest = sha256(b"abc").unwrap();
+        let hex = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn mixed_binary_roundtrip_checks_exact_hash_and_keeps_first_backup() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("agy.exe");
+        let original = b"\xff\0inexigible\x80ineligible\x00";
+        fs::write(&target, original).unwrap();
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!((report.patched, report.failed), (1, 0));
+        let backup = fs::read(backup_path(&target)).unwrap();
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!((report.already, report.failed), (1, 0));
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), backup);
+        let report = crate::binpatch::unpatch_install(&fixture.0);
+        assert_eq!(
+            (report.patched, report.failed),
+            (1, 0),
+            "{:?}",
+            report.lines.first().map(|l| &l.note)
+        );
+        let actual = fs::read(&target).unwrap();
+        assert_eq!(sha256(&actual).unwrap(), sha256(original).unwrap());
+        assert_eq!(actual, original);
+        assert!(!backup_path(&target).exists());
+    }
+
+    #[test]
+    fn js_update_preserves_current_file_and_original() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("resources/app/out/main.js");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"original").unwrap();
+        apply(&fixture.0, &target, b"original", b"changed").unwrap();
+        let backup = fs::read(backup_path(&target)).unwrap();
+        fs::write(&target, b"updated").unwrap();
+        let report = crate::idepatch::unpatch_install(&fixture.0);
+        assert_eq!(report.failed, 1);
+        assert!(report.lines[0].note.contains("SHA-256"));
+        assert_eq!(fs::read(&target).unwrap(), b"updated");
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), backup);
+        assert!(apply(&fixture.0, &target, b"updated", b"new proposal").is_err());
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), backup);
+    }
+
+    #[test]
+    fn truncated_and_legacy_backups_are_preserved_on_apply_and_restore() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("test.bin");
+        fs::write(&target, b"abc").unwrap();
+        apply(&fixture.0, &target, b"abc", b"def").unwrap();
+        let bak = backup_path(&target);
+        let complete = fs::read(&bak).unwrap();
+        for incomplete in [
+            b"legacy original".as_slice(),
+            &complete[..MAGIC.len()],
+            &complete[..complete.len() - 1],
+        ] {
+            fs::write(&bak, incomplete).unwrap();
+            assert!(restore(&fixture.0, &target, b"def").is_err());
+            assert!(apply(&fixture.0, &target, b"def", b"ghi").is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"def");
+            assert_eq!(fs::read(&bak).unwrap(), incomplete);
+        }
+    }
+
+    #[test]
+    fn interruption_before_rename_keeps_original_and_allows_recovery() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("test.bin");
+        fs::write(&target, b"original").unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target)
+            .unwrap();
+        let error = apply(&fixture.0, &target, b"original", b"result").unwrap_err();
+        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert!(error.contains("32") || error.contains("5"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
+        drop(locked);
+        assert!(restore(&fixture.0, &target, b"original").unwrap());
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn updated_during_staging_is_preserved() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("test.bin");
+        fs::write(&target, b"prior").unwrap();
+        let result = write_stage(&fixture.0, &target, b"prior", |file, _| {
+            file.write_all(b"proposed")?;
+            // Simulate a client update after the earlier read.
+            fs::write(&target, b"client update")
+        });
+        assert!(result.unwrap_err().to_string().contains("конфликт"));
+        assert_eq!(fs::read(&target).unwrap(), b"client update");
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn parent_cannot_be_swapped_while_recovery_uses_child_paths() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.join("installation");
+        let moved = fixture.0.join("moved");
+        fs::create_dir(&parent).unwrap();
+        let guards = hold_parents(&fixture.0, &parent.join("client.bin")).unwrap();
+        assert!(fs::rename(&parent, &moved).is_err());
+        assert!(parent.is_dir());
+        drop(guards);
+        fs::rename(&parent, &moved).unwrap();
+    }
+
+    #[test]
+    fn failed_partial_stage_is_never_published() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("test.bin");
+        fs::write(&target, b"prior").unwrap();
+        let result = write_stage(&fixture.0, &target, b"prior", |file, _| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("simulated interruption"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"prior");
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+}

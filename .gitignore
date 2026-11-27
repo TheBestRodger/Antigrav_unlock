@@ -1,0 +1,18 @@
+# Allow only the crate, its Windows helpers and its tests.
+*
+!/.gitignore
+!/Cargo.toml
+!/Cargo.lock
+!/src/
+!/src/**/
+!/src/**/*.rs
+!/windows/
+!/windows/*.ps1
+!/windows/*.cs
+!/tests/
+!/tests/**/
+!/tests/**/*.rs
+!/tests/**/*.ps1
+!/tests/**/*.py
+
+target/

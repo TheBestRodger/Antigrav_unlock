@@ -1,0 +1,15 @@
+[package]
+name = "antigravity-unlock"
+version = "1.0.0"
+edition = "2021"
+description = "Console unlocker/patcher for Antigravity (Windows x64)"
+
+[dependencies]
+regex = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
