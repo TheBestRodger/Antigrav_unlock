@@ -20,7 +20,9 @@ fn planned(fs: &impl FsRead, root: &Path, path: &Path, js: bool) -> Result<bool,
                 return Err(format!("{}: ожидался файл копии", backup.display()));
             }
             let record = bytes(fs, &backup).map_err(|e| format!("{}: {e}", backup.display()))?;
-            recovery::check_backup(&backup, &current, &record)?;
+            // A stale but intact record is moved aside by the patch itself, so
+            // only an unreadable or corrupt record stops the preview.
+            recovery::record_state(&backup, &current, &record)?;
         }
         if js {
             return idepatch::preview(

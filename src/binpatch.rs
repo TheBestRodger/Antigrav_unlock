@@ -36,7 +36,10 @@ impl State {
 }
 
 enum Change {
-    Applied(usize),
+    Applied {
+        replacements: usize,
+        stale_removed: bool,
+    },
     AlreadyTarget,
 }
 
@@ -135,7 +138,10 @@ fn apply(inst: &Path, path: &Path, revert: bool) -> Result<Change, String> {
     let original = fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
     if revert {
         if crate::recovery::restore(inst, path, &original)? {
-            return Ok(Change::Applied(0));
+            return Ok(Change::Applied {
+                replacements: 0,
+                stale_removed: false,
+            });
         }
         if contains(&original, PATCHED) {
             return Err(format!(
@@ -146,7 +152,6 @@ fn apply(inst: &Path, path: &Path, revert: bool) -> Result<Change, String> {
         return Ok(Change::AlreadyTarget);
     }
 
-    crate::recovery::validate_existing(inst, path, &original)?;
     let mut data = original.clone();
     let replacements = replace_all(&mut data, ORIGINAL, PATCHED);
     if replacements == 0 {
@@ -155,8 +160,23 @@ fn apply(inst: &Path, path: &Path, revert: bool) -> Result<Change, String> {
         }
         return Err("сигнатура не найдена — вероятно, вышла новая версия Antigravity".into());
     }
+    // A client update replaces the patched file and leaves the record of the
+    // previous version behind. That record cannot roll back the new file, so
+    // it is removed and replaced by one for this build: only a single backup
+    // per target is kept.
+    let stale_removed = match crate::recovery::validate_existing(inst, path, &original) {
+        Ok(()) => false,
+        Err(conflict) => match crate::recovery::discard_stale(inst, path, &original) {
+            Ok(true) => true,
+            Ok(false) => return Err(conflict),
+            Err(e) => return Err(format!("{conflict}; {e}")),
+        },
+    };
     crate::recovery::apply(inst, path, &original, &data)?;
-    Ok(Change::Applied(replacements))
+    Ok(Change::Applied {
+        replacements,
+        stale_removed,
+    })
 }
 
 fn run(inst: &Path, revert: bool) -> Report {
@@ -176,15 +196,22 @@ fn run(inst: &Path, revert: bool) -> Report {
     for bin in targets {
         let name = bin.display().to_string();
         match apply(inst, &bin, revert) {
-            Ok(Change::Applied(n)) => {
+            Ok(Change::Applied {
+                replacements,
+                stale_removed,
+            }) => {
                 report.patched += 1;
                 report.lines.push(Line {
                     name,
                     ok: true,
                     note: if revert {
                         "восстановлен из проверенной копии".into()
+                    } else if stale_removed {
+                        format!(
+                            "патч применён, замен: {replacements}; устаревшая копия предыдущей версии удалена"
+                        )
                     } else {
-                        format!("патч применён, замен: {n}")
+                        format!("патч применён, замен: {replacements}")
                     },
                 });
             }

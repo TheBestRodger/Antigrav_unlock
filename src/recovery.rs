@@ -120,16 +120,62 @@ fn parse<'a>(path: &Path, data: &'a [u8]) -> Result<Record<'a>, String> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordState {
+    /// `current` is the recorded original or the recorded patch result.
+    Matching,
+    /// An intact record that belongs to other file contents, such as after a
+    /// client update replaced the patched file.
+    Stale,
+}
+
 /// Pure with respect to files and system state; also used by read-only preview.
-pub fn check_backup(path: &Path, current: &[u8], backup: &[u8]) -> Result<(), String> {
+pub fn record_state(path: &Path, current: &[u8], backup: &[u8]) -> Result<RecordState, String> {
     let record = parse(path, backup)?;
-    if current != record.original
-        && sha256(current).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?
-            != record.result_hash
-    {
-        return Err(conflict(path, "текущее содержимое изменилось после записи"));
+    if current == record.original {
+        return Ok(RecordState::Matching);
     }
-    Ok(())
+    if sha256(current).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?
+        == record.result_hash
+    {
+        return Ok(RecordState::Matching);
+    }
+    Ok(RecordState::Stale)
+}
+
+pub fn check_backup(path: &Path, current: &[u8], backup: &[u8]) -> Result<(), String> {
+    match record_state(path, current, backup)? {
+        RecordState::Matching => Ok(()),
+        RecordState::Stale => Err(conflict(path, "текущее содержимое изменилось после записи")),
+    }
+}
+
+/// Remove a verified but out-of-date recovery record so the current file can
+/// receive a fresh one. Exactly one record per target is kept: the one that
+/// describes the file actually on disk. A record that cannot be verified is
+/// left untouched and still blocks the patch.
+pub fn discard_stale(root: &Path, path: &Path, current: &[u8]) -> Result<bool, String> {
+    let bak = backup_path(path);
+    let _parents =
+        hold_parents(root, path).map_err(|e| format!("проверка {}: {e}", path.display()))?;
+    check_target(root, &bak).map_err(|e| format!("проверка {}: {e}", bak.display()))?;
+    const READ_DELETE: u32 = 0x8000_0000 | 0x0001_0000;
+    let mut f = match OpenOptions::new()
+        .access_mode(READ_DELETE)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(&bak)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("открытие {}: {e}", bak.display())),
+    };
+    let bytes = read_record(&mut f, &bak)?;
+    if record_state(&bak, current, &bytes)? != RecordState::Stale {
+        return Ok(false);
+    }
+    retire(&f, &bak).map_err(|e| format!("удаление устаревшей копии {}: {e}", bak.display()))?;
+    Ok(true)
 }
 
 pub fn validate_existing(root: &Path, path: &Path, current: &[u8]) -> Result<(), String> {
@@ -409,6 +455,91 @@ mod tests {
         assert_eq!(sha256(&actual).unwrap(), sha256(original).unwrap());
         assert_eq!(actual, original);
         assert!(!backup_path(&target).exists());
+    }
+
+    #[test]
+    fn client_update_replaces_stale_record_and_patches_new_build() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("agy.exe");
+        fs::write(&target, b"\xff\0ineligible\0ineligible\x80").unwrap();
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!((report.patched, report.failed), (1, 0));
+
+        // An updater replaces the patched file with a larger, still-unpatched
+        // build, leaving the previous version's record behind.
+        let updated = b"\xff\0ineligible\0ineligible\0ineligible\x80";
+        fs::write(&target, updated).unwrap();
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!(
+            (report.patched, report.failed),
+            (1, 0),
+            "{:?}",
+            report.lines.first().map(|l| &l.note)
+        );
+        assert!(report.lines[0].note.contains("устаревшая копия"));
+
+        // Exactly one backup remains: the record for the build just patched.
+        let entries: Vec<_> = fs::read_dir(&fixture.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let new_backup = fs::read(backup_path(&target)).unwrap();
+        assert_eq!(
+            parse(&backup_path(&target), &new_backup).unwrap().original,
+            updated
+        );
+
+        // Rollback targets the build that was actually patched.
+        let report = crate::binpatch::unpatch_install(&fixture.0);
+        assert_eq!(
+            (report.patched, report.failed),
+            (1, 0),
+            "{:?}",
+            report.lines.first().map(|l| &l.note)
+        );
+        assert_eq!(fs::read(&target).unwrap(), updated);
+        assert!(!backup_path(&target).exists());
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn already_patched_build_with_stale_record_is_not_a_failure() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("agy.exe");
+        fs::write(&target, b"old ineligible").unwrap();
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!((report.patched, report.failed), (1, 0));
+
+        // A newer build that is already patched elsewhere: only the renamed
+        // signature remains, so there is nothing to write.
+        fs::write(&target, b"new build inexigible").unwrap();
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!((report.patched, report.already, report.failed), (0, 1, 0));
+        assert_eq!(fs::read(&target).unwrap(), b"new build inexigible");
+    }
+
+    #[test]
+    fn corrupt_record_after_update_is_preserved_and_blocks_patch() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("agy.exe");
+        fs::write(&target, b"old ineligible").unwrap();
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!((report.patched, report.failed), (1, 0));
+
+        fs::write(&target, b"new build with ineligible").unwrap();
+        let bak = backup_path(&target);
+        let complete = fs::read(&bak).unwrap();
+        let truncated = complete[..MAGIC.len()].to_vec();
+        fs::write(&bak, &truncated).unwrap();
+
+        let report = crate::binpatch::patch_install(&fixture.0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(fs::read(&target).unwrap(), b"new build with ineligible");
+        assert_eq!(fs::read(&bak).unwrap(), truncated);
+        assert!(!fs::read_dir(&fixture.0)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".stale-")));
     }
 
     #[test]

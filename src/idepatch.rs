@@ -67,10 +67,20 @@ fn change(inst: &Path, target: &Path, revert: bool) -> Result<(&'static str, boo
         }
         return Ok(("нечего откатывать", false));
     }
-    recovery::validate_existing(inst, target, &bytes)?;
     match plan(target, content)? {
         Plan::Skip(note) => Ok((note, false)),
         Plan::Write(text) => {
+            // An application update leaves the record of the previous build
+            // behind. It is removed before the new build gets its own verified
+            // copy, so each target keeps a single backup.
+            match recovery::validate_existing(inst, target, &bytes) {
+                Ok(()) => {}
+                Err(conflict) => match recovery::discard_stale(inst, target, &bytes) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(conflict),
+                    Err(e) => return Err(format!("{conflict}; {e}")),
+                },
+            }
             recovery::apply(inst, target, &bytes, text.as_bytes())?;
             Ok(("патч применён", true))
         }
