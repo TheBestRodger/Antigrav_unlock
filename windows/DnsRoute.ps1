@@ -4,6 +4,11 @@ $Server = '217.144.190.216'
 $script:Domains = @('cloudcode-pa.googleapis.com', 'daily-cloudcode-pa.googleapis.com', 'aicode.googleapis.com')
 $script:OwnerTag = 'AntigravityDnsRoute/v1'
 $script:RuleTitle = 'Antigravity DNS route'
+# The predecessor ("Antigravity Configurator") left its own NRPT rules and a
+# logon task behind. Its forwarder is gone, so those rules black-hole DNS for
+# exactly the domains below. They are recognised by this tag and cleaned up.
+$script:LegacyRuleComment = 'AG_UNLOCKER_NRPT_V2'
+$script:LegacyTaskNames = @('AG Unlocker DNS', 'AG Unlocker Watchdog')
 
 function Assert-Admin {
     $user = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -69,6 +74,61 @@ function Get-MatchedDomains($Rule) {
     }
 }
 
+function Get-LegacyRules {
+    @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object Comment -ceq $script:LegacyRuleComment)
+}
+
+# Only what the predecessor actually wrote is removed: our exact domains
+# redirected to a loopback forwarder. A modified rule is reported, never guessed at.
+function Test-LegacyRule($Rule) {
+    $names = @(Get-Namespaces $Rule)
+    if (-not $names.Count -or @($names | Where-Object { $script:Domains -notcontains $_ }).Count) {
+        return $false
+    }
+    $servers = @(($Rule.NameServers -join ',') -split '[,;\s]+' | Where-Object { $_ })
+    return ($servers.Count -ge 1 -and
+        @($servers | Where-Object { $_ -notmatch '^127(\.|$)' }).Count -eq 0)
+}
+
+function Get-LegacyTasks {
+    foreach ($name in $script:LegacyTaskNames) {
+        Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-LegacyTask($Task) {
+    $paths = @($Task.Actions | ForEach-Object { $_.Execute } | Where-Object { $_ })
+    return ($paths.Count -ge 1 -and
+        @($paths | Where-Object { $_ -notmatch '(?i)(^|\\)ag_dns\.exe$' }).Count -eq 0)
+}
+
+# Disable the predecessor's background task and remove its dead DNS rules.
+# Both are recognisable by tag/action, so nothing else is touched.
+function Remove-LegacyConfig {
+    $cacheChanged = $false
+    foreach ($task in @(Get-LegacyTasks)) {
+        if (-not (Test-LegacyTask $task)) {
+            throw "Задача $($task.TaskName) не похожа на компонент прежней версии анлокера. Она сохранена."
+        }
+        if ($task.State -ne 'Disabled') {
+            Disable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null
+            "Отключена задача прежней версии: $($task.TaskName)."
+        }
+    }
+    foreach ($rule in @(Get-LegacyRules)) {
+        # Re-read by name before deleting, exactly as rollback does.
+        $current = @(Get-DnsClientNrptRule -Name $rule.Name -ErrorAction Stop)
+        if ($current.Count -ne 1 -or $current[0].Comment -cne $script:LegacyRuleComment -or
+            -not (Test-LegacyRule $current[0])) {
+            throw "Правило прежней версии $($rule.Name) изменено ($($rule.NameServers -join ', ')). Оно сохранено."
+        }
+        Remove-DnsClientNrptRule -Name $rule.Name -Force -ErrorAction Stop
+        "Удалено правило прежней версии NRPT $($rule.Name)."
+        $cacheChanged = $true
+    }
+    if ($cacheChanged) { Clear-DnsClientCache -ErrorAction Stop }
+}
+
 function Test-ManagedRule($Rule, [string] $Server) {
     if ($Rule.Comment -cne $script:OwnerTag -or $Rule.DisplayName -cne $script:RuleTitle) { return $false }
     $id = [guid]::Empty
@@ -113,6 +173,7 @@ function Assert-WindowsResolution {
 
 function Enable-AntigravityDns([string] $Server) {
     Assert-Admin
+    Remove-LegacyConfig
     Assert-ClearClient
     $local = @(Get-DnsClientNrptRule -ErrorAction Stop)
     $ours = @($local | Where-Object Comment -eq $script:OwnerTag)
@@ -163,6 +224,7 @@ function Get-ManagedRuleAddress($Rule, [string[]] $Addresses) {
 
 function Disable-AntigravityDns([string[]] $Addresses = @($script:ResolverNames.Keys)) {
     Assert-Admin
+    Remove-LegacyConfig
     $tagged = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object Comment -eq $script:OwnerTag)
     $kept = @()
     $removed = 0
@@ -198,6 +260,22 @@ function Disable-AntigravityDns([string[]] $Addresses = @($script:ResolverNames.
 }
 
 function Show-RouteStatus {
+    # Leftovers of the predecessor take precedence over our own state: while
+    # they exist, DNS for the client does not work even though our rule is absent.
+    $legacyItems = [Collections.Generic.List[string]]::new()
+    foreach ($rule in @(Get-LegacyRules)) {
+        $legacyItems.Add("правило NRPT $($rule.Name) -> $($rule.NameServers -join ', ')")
+    }
+    foreach ($task in @(Get-LegacyTasks | Where-Object { $_.State -ne 'Disabled' })) {
+        $legacyItems.Add("задача $($task.TaskName)")
+    }
+    if (Get-Process -Name ag_dns -ErrorAction SilentlyContinue) {
+        $legacyItems.Add('процесс ag_dns.exe')
+    }
+    if ($legacyItems.Count) {
+        "partial Обнаружены настройки прежней версии анлокера: $($legacyItems -join '; '). Команда dns off удалит их."
+        return
+    }
     $tagged = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object Comment -eq $script:OwnerTag)
     $markers = @($script:ResolverNames.Keys | Where-Object { Get-DohOwnership $_ })
     $legacy = @($markers | Where-Object { $_ -ne $Server })

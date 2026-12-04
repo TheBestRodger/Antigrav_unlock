@@ -85,6 +85,27 @@ function Remove-DnsClientNrptRule {
     }
 }
 
+function Get-ScheduledTask {
+    [CmdletBinding()]
+    param([string] $TaskName, [string] $TaskPath)
+    foreach ($task in $script:LegacyTasks) {
+        if (-not $TaskName -or $task.TaskName -eq $TaskName) { $task }
+    }
+}
+
+function Disable-ScheduledTask {
+    [CmdletBinding()]
+    param([string] $TaskName, [string] $TaskPath)
+    foreach ($task in $script:LegacyTasks) {
+        if ($task.TaskName -eq $TaskName) {
+            $task.State = 'Disabled'
+            $script:DisabledTasks++
+            return
+        }
+    }
+    throw "Unexpected task disable: $TaskName"
+}
+
 function Reset-FakeDns {
     $script:FakeRules = @{}
     $script:Added = 0
@@ -97,6 +118,8 @@ function Reset-FakeDns {
     $script:DohMarkers = @{}
     $script:NamedReads = 0
     $script:ChangeBeforeRemoval = $false
+    $script:LegacyTasks = @()
+    $script:DisabledTasks = 0
 }
 
 function Assert-True([bool] $Condition, [string] $Message) {
@@ -193,4 +216,37 @@ Reset-FakeDns
 Enable-AntigravityDns -Server $resolver | Out-Null
 $script:PolicyReadFails = $true
 Assert-Fails { Show-RouteStatus } 'A CIM read error was reported as a successful partial status.'
-Write-Output 'PASS: scoped DNS changes, migration, partial cleanup, read errors, conflicts, concurrent change, and rollback (all mocked).'
+
+$legacyTask = {
+    @([pscustomobject]@{
+        TaskName = 'AG Unlocker DNS'
+        TaskPath = '\'
+        State    = 'Ready'
+        Actions  = @([pscustomobject]@{ Execute = 'C:\ProgramData\AGUnlocker\ag_dns.exe' })
+    })
+}
+
+Reset-FakeDns
+$legacyRule = Add-DnsClientNrptRule -Namespace $expected -NameServers '127.0.0.53' -Comment 'AG_UNLOCKER_NRPT_V2' -PassThru
+$script:LegacyTasks = & $legacyTask
+$status = Show-RouteStatus
+Assert-True ($status -like "partial *$($legacyRule.Name)*AG Unlocker DNS*dns off*") 'Legacy configuration must be visible in status with a cleanup hint.'
+Enable-AntigravityDns -Server $resolver | Out-Null
+Assert-True (-not $script:FakeRules.ContainsKey($legacyRule.Name)) 'Enable did not remove the legacy rule.'
+Assert-True ($script:DisabledTasks -eq 1) 'Enable did not disable the legacy task.'
+Assert-True ((Show-RouteStatus) -eq 'on') 'The new route must be active after migration.'
+Disable-AntigravityDns | Out-Null
+Assert-True ($script:FakeRules.Count -eq 0) 'Rollback left a rule behind.'
+
+Reset-FakeDns
+$edited = Add-DnsClientNrptRule -Namespace $expected -NameServers $otherResolver -Comment 'AG_UNLOCKER_NRPT_V2' -PassThru
+Assert-Fails { Enable-AntigravityDns -Server $resolver } 'A modified legacy rule must block Enable.'
+Assert-True ($script:FakeRules.ContainsKey($edited.Name) -and $script:Added -eq 1 -and $script:Removed -eq 0) 'A modified legacy rule was removed or a new rule was written.'
+
+Reset-FakeDns
+$legacyRule = Add-DnsClientNrptRule -Namespace $expected -NameServers '127.0.0.53' -Comment 'AG_UNLOCKER_NRPT_V2' -PassThru
+$script:LegacyTasks = & $legacyTask
+Disable-AntigravityDns | Out-Null
+Assert-True (-not $script:FakeRules.ContainsKey($legacyRule.Name) -and $script:DisabledTasks -eq 1) 'dns off did not clean the legacy setup.'
+
+Write-Output 'PASS: scoped DNS changes, migration, legacy cleanup, partial cleanup, read errors, conflicts, concurrent change, and rollback (all mocked).'
