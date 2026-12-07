@@ -16,6 +16,17 @@ const REGION_403: &str = "\"reason\": \"unsupported_location\"";
 const ANSWER_CALL: &str = "streamgeneratecontent";
 const ANSWER_ID: &str = "responseid:";
 
+/// A connection dropped below the model API: TLS records the client could not
+/// verify, or a stream the peer closed early. On Antigravity these usually mean
+/// a proxy, TUN driver or DPI box mangled the post-quantum ClientHello.
+const TRANSPORT_ERRORS: &[&str] = &[
+    "tls: bad record mac",
+    ": eof",
+    "unexpected eof",
+    "broken pipe",
+    "connection reset",
+];
+
 const OVERLOAD_503: &str = "unavailable (code 503)";
 const OVERLOAD_429: &str = "resource_exhausted (code 429)";
 const OVERLOAD_TRAFFIC: &str = "experiencing high traffic";
@@ -199,6 +210,10 @@ pub struct History {
     pub overloaded: Option<Overload>,
     /// The account's credentials refused (401) inside `recent`.
     pub unauthorized: Option<Sighting>,
+    /// A TLS/HTTP stream drop inside `horizon`: the newest and how many.
+    pub transport: Option<Sighting>,
+    /// The same drops inside `recent`.
+    pub transport_recent: Option<Sighting>,
     /// Every Google-side failure (503, 429, 500, "high traffic") inside
     /// `horizon`: the newest and how many. The report's 12 h line; `overloaded`
     /// is the ten-minute one the card is drawn from.
@@ -212,6 +227,26 @@ pub struct Overload {
     pub count: usize,
     /// The model named in the newest line; empty when the line names none.
     pub model: String,
+}
+
+/// A line that records a connection torn down below the model API.
+pub fn is_transport_error(line: &[u8]) -> bool {
+    TRANSPORT_ERRORS
+        .iter()
+        .any(|needle| contains_ci(line, needle.as_bytes()))
+}
+
+/// Whether the line carries a glog stamp no older than `max`. Used by the
+/// model check: a new session log can be a hard link to the running
+/// `cli.log`, so its first read also contains old events that must not be
+/// attributed to the check.
+pub fn line_within(line: &str, max: Duration) -> bool {
+    let Some(now) = crate::utils::local_clock() else {
+        return true;
+    };
+    parse_stamp(line)
+        .and_then(|at| age_secs(at, now))
+        .is_some_and(|seconds| Duration::from_secs(u64::from(seconds)) <= max)
 }
 
 /// A line that says Google had no room for the request.
@@ -258,7 +293,8 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> std::i
             let overloaded = is_overload(line.as_bytes());
             let server_error = overloaded || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
-            if refusals == 0 && !answered && !server_error && !unauthorized {
+            let transport = is_transport_error(line.as_bytes());
+            if refusals == 0 && !answered && !server_error && !unauthorized && !transport {
                 continue;
             }
             let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
@@ -289,6 +325,12 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> std::i
             }
             if unauthorized && ago <= recent {
                 bump(&mut out.unauthorized, ago, 1);
+            }
+            if transport {
+                bump(&mut out.transport, ago, 1);
+                if ago <= recent {
+                    bump(&mut out.transport_recent, ago, 1);
+                }
             }
             if refusals > 0 {
                 bump(&mut out.refused, ago, refusals);
@@ -1185,6 +1227,97 @@ API Error: {Reason:UNSUPPORTED_LOCATION}
         let u = h.unauthorized.expect("two 401s");
         assert_eq!(u.count, 2);
         assert!(h.refused.is_none() && h.answered.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tls_drops_are_recognised_but_ordinary_answers_are_not() {
+        assert!(is_transport_error(
+            b"Run: attempt 1 failed (stream reading error: local error: tls: bad record MAC)"
+        ));
+        assert!(is_transport_error(
+            b"Run: attempt 2 failed (request failed: Post \"https://x\": EOF)"
+        ));
+        assert!(is_transport_error(
+            b"Run: attempt 3 failed (write: broken pipe)"
+        ));
+        assert!(is_transport_error(b"read: connection reset by peer"));
+        assert!(!is_transport_error(
+            b"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x1 ResponseID: abc"
+        ));
+        assert!(!is_transport_error(
+            b"UNAVAILABLE (code 503): No capacity available"
+        ));
+    }
+
+    #[test]
+    fn only_stamped_lines_inside_the_window_are_counted() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        if now.second_of_day < 60 {
+            return;
+        }
+        let sod = now.second_of_day - 30;
+        let stamp = format!(
+            "I{:02}{:02} {:02}:{:02}:{:02}.123456       1 x.go:1] ",
+            now.month,
+            now.day,
+            sod / 3600,
+            (sod / 60) % 60,
+            sod % 60
+        );
+        let line = format!("{}tls: bad record MAC", stamp);
+        assert!(line_within(&line, Duration::from_secs(600)));
+        assert!(!line_within(&line, Duration::from_secs(10)));
+        assert!(!line_within(
+            "no stamp on this line",
+            Duration::from_secs(600)
+        ));
+    }
+
+    #[test]
+    fn history_reads_transport_drops_in_both_windows() {
+        let Some(now) = crate::utils::local_clock() else {
+            return;
+        };
+        if now.second_of_day < 3600 {
+            return;
+        }
+        let stamp = |back: u32| {
+            let sod = now.second_of_day - back;
+            format!(
+                "I{:02}{:02} {:02}:{:02}:{:02}.123456       1 machine_generate.go:596] ",
+                now.month,
+                now.day,
+                sod / 3600,
+                (sod / 60) % 60,
+                sod % 60
+            )
+        };
+        let path = temp_log("transport");
+        append(
+            &path,
+            &format!(
+                "{}Run: attempt 1 failed (stream reading error: local error: tls: bad record MAC), retrying in 4s\n",
+                stamp(1500)
+            ),
+        );
+        append(
+            &path,
+            &format!(
+                "{}Run: attempt 1 failed (request failed: Post \"https://x\": EOF), retrying in 4s\n",
+                stamp(120)
+            ),
+        );
+        let h = history(
+            std::slice::from_ref(&path),
+            Duration::from_secs(600),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        assert_eq!(h.transport.expect("two drops in the horizon").count, 2);
+        assert_eq!(h.transport_recent.expect("one drop in recent").count, 1);
         let _ = fs::remove_file(&path);
     }
 

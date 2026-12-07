@@ -16,6 +16,10 @@ pub enum Command {
     DnsOn,
     DnsOff,
     Elevate,
+    Check { all: bool, stress: bool },
+    FixStatus,
+    FixOn,
+    FixOff,
 }
 
 fn parse(args: &[String], interactive: bool) -> Result<Command, String> {
@@ -48,6 +52,21 @@ fn parse(args: &[String], interactive: bool) -> Result<Command, String> {
         ["dns", "on"] => DnsOn,
         ["dns", "off"] => DnsOff,
         ["elevate"] => Elevate,
+        ["check"] | ["models"] => Check {
+            all: false,
+            stress: false,
+        },
+        ["check", "--all"] | ["models", "--all"] => Check {
+            all: true,
+            stress: false,
+        },
+        ["check", "--stress"] | ["models", "--stress"] => Check {
+            all: false,
+            stress: true,
+        },
+        ["fix"] | ["fix", "on"] | ["tls", "on"] => FixOn,
+        ["fix", "off"] | ["tls", "off"] => FixOff,
+        ["fix", "status"] | ["tls"] | ["tls", "status"] => FixStatus,
         _ => {
             return Err(format!(
                 "Неизвестная команда или аргумент: {}. См. --help.",
@@ -67,9 +86,15 @@ const HELP: &str = "\
   patch --dry-run   показать предполагаемые изменения файлов
   patch             применить изменения клиента
   unpatch, revert   восстановить файлы из проверенных копий
-  unlock            применить изменения клиента и включить DNS
+  unlock            применить изменения клиента, DNS и исправление TLS
   dns status        прочитать состояние маршрута
   dns on, dns off   изменить маршрут (нужен администратор)
+  check             проверить текущую модель и список доступных моделей
+  check --all       проверить каждую доступную модель
+  check --stress    проверить длинный поток на текущей модели
+  fix, fix on       включить исправление обрывов TLS (GODEBUG)
+  fix off           снять исправление TLS
+  fix status        показать состояние исправления TLS
   elevate           запросить повышение прав для нового окна
   --version         вывести версию
   --help            показать справку

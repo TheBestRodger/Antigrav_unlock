@@ -166,10 +166,32 @@ fn configuration_state_and_dns_read_failure_have_distinct_output_and_exit_codes(
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(
-            crate::status_summary(Ok(()), state, &mut out, &mut err).unwrap(),
+            crate::status_summary(
+                Ok(()),
+                state,
+                Ok(crate::tlsfix::Status {
+                    current: String::new(),
+                    active: false,
+                    owned: false,
+                    unchanged: false,
+                }),
+                &mut out,
+                &mut err
+            )
+            .unwrap(),
             code
         );
-        let (expected, empty) = if code == 0 { (out, err) } else { (err, out) };
-        assert!(empty.is_empty() && String::from_utf8(expected).unwrap().contains(message));
+        let expected = if code == 0 { &out } else { &err };
+        assert!(String::from_utf8(expected.clone())
+            .unwrap()
+            .contains(message));
+        if code == 0 {
+            assert!(err.is_empty());
+        } else {
+            // The TLS line is still printed on the other stream.
+            assert!(String::from_utf8(out)
+                .unwrap()
+                .contains("Исправление обрывов TLS"));
+        }
     }
 }

@@ -27,6 +27,7 @@ pub fn print() -> u8 {
                 print_count("начало ответа модели", history.answered);
                 print_count("региональный отказ", history.refused);
                 print_count("ошибка сервера или перегрузка", history.server_errors);
+                print_count("обрыв TLS/HTTP-соединения", history.transport);
                 if let Some(v) = history.verify {
                     println!(
                         "    Запрос проверки аккаунта — {} мин назад",
@@ -36,6 +37,7 @@ pub fn print() -> u8 {
                 println!("  За 10 минут:");
                 print_count("отказ авторизации (401)", history.unauthorized);
                 print_count("региональный отказ", history.refused_recent);
+                print_count("обрыв TLS/HTTP-соединения", history.transport_recent);
                 print_count(
                     "перегрузка",
                     history.overloaded.map(|o| Sighting {

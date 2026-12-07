@@ -24,9 +24,13 @@ mod log_report;
 #[cfg(windows)]
 mod ls_log;
 #[cfg(windows)]
+mod modelcheck;
+#[cfg(windows)]
 mod preview;
 #[cfg(windows)]
 mod recovery;
+#[cfg(windows)]
+mod tlsfix;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
@@ -81,6 +85,10 @@ fn execute(command: cli::Command) -> u8 {
         DnsOn => dns_change(true),
         DnsOff => dns_change(false),
         Elevate => elevate_cmd(),
+        Check { all, stress } => modelcheck::run(all, stress),
+        FixStatus => fix_status_cmd(),
+        FixOn => tls_change(true),
+        FixOff => tls_change(false),
         Help | Version | Preview => unreachable!("handled by CLI"),
     }
 }
@@ -97,13 +105,17 @@ fn menu() -> u8 {
         println!("Antigravity Unlocker {VERSION}");
         println!("  1. Разблокировать Antigravity (патч клиента)");
         println!("  2. Включить DNS-маршрут для РФ (нужен администратор)");
-        println!("  3. Разблокировать полностью (патч клиента + DNS)");
+        println!("  3. Разблокировать полностью (патч клиента + DNS + исправление TLS)");
         println!("  4. Проверить состояние");
         println!("  5. Откатить патч клиента");
         println!("  6. Выключить DNS-маршрут");
         println!("  7. Перезапустить от имени администратора");
         println!("  8. Диагностика локального журнала");
         println!("  9. Предварительный просмотр изменений");
+        println!(" 10. Проверить модели (быстро)");
+        println!(" 11. Проверить длинный поток на текущей модели");
+        println!(" 12. Включить исправление обрывов TLS (GODEBUG)");
+        println!(" 13. Снять исправление TLS");
         println!("  0. Выход");
         print!("Выбор: ");
         let _ = io::stdout().flush();
@@ -161,6 +173,22 @@ fn menu() -> u8 {
                 }
                 press_enter();
             }
+            "10" => {
+                modelcheck::run(false, false);
+                press_enter();
+            }
+            "11" => {
+                modelcheck::run(false, true);
+                press_enter();
+            }
+            "12" => {
+                tls_change(true);
+                press_enter();
+            }
+            "13" => {
+                tls_change(false);
+                press_enter();
+            }
             "0" | "q" | "exit" => {
                 println!("Выход.");
                 return 0;
@@ -212,6 +240,7 @@ fn status_cmd(with_installs: bool) -> u8 {
     status_summary(
         local,
         dns_route::status(),
+        tlsfix::status(),
         &mut io::stdout(),
         &mut io::stderr(),
     )
@@ -225,6 +254,7 @@ fn status_cmd(with_installs: bool) -> u8 {
 fn status_summary(
     local: io::Result<()>,
     dns: Result<dns_route::RouteState, String>,
+    tls: Result<tlsfix::Status, String>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
@@ -241,6 +271,24 @@ fn status_summary(
         }
         Err(e) => {
             writeln!(err, "Не удалось проверить DNS-маршрут: {e}")?;
+            code = 1;
+        }
+    }
+    match tls {
+        Ok(status) if status.active => {
+            let note = if !status.owned {
+                "включено (GODEBUG задан вручную)"
+            } else if status.unchanged {
+                "включено"
+            } else {
+                "включено (GODEBUG изменён после включения)"
+            };
+            writeln!(out, "Исправление обрывов TLS: {note}")?;
+            writeln!(out, "  GODEBUG={}", status.current)?;
+        }
+        Ok(_) => writeln!(out, "Исправление обрывов TLS: выключено")?,
+        Err(e) => {
+            writeln!(err, "Не удалось проверить исправление TLS: {e}")?;
             code = 1;
         }
     }
@@ -365,9 +413,11 @@ fn unlock_cmd() -> u8 {
     let patch_code = patch_cmd();
     println!();
     let dns_code = dns_change(true);
-    if patch_code == 0 && dns_code == 0 {
+    println!();
+    let tls_code = tls_change(true);
+    if patch_code == 0 && dns_code == 0 && tls_code == 0 {
         println!();
-        println!("Изменения клиента и DNS применены.");
+        println!("Изменения клиента, DNS и исправление TLS применены.");
         0
     } else {
         let label = |code| {
@@ -378,11 +428,61 @@ fn unlock_cmd() -> u8 {
             }
         };
         eprintln!(
-            "Итог: файлы клиента — {}, DNS — {}.",
+            "Итог: файлы клиента — {}, DNS — {}, исправление TLS — {}.",
             label(patch_code),
-            label(dns_code)
+            label(dns_code),
+            label(tls_code)
         );
         1
+    }
+}
+
+#[cfg(windows)]
+fn tls_change(enabled: bool) -> u8 {
+    let result = if enabled {
+        tlsfix::apply()
+    } else {
+        tlsfix::revert()
+    };
+    match result {
+        Ok(note) => {
+            println!("{note}");
+            0
+        }
+        Err(e) => {
+            eprintln!("Исправление обрывов TLS: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(windows)]
+fn fix_status_cmd() -> u8 {
+    match tlsfix::status() {
+        Ok(status) => {
+            let note = if status.active {
+                if !status.owned {
+                    "включено (GODEBUG задан вручную)"
+                } else if status.unchanged {
+                    "включено"
+                } else {
+                    "включено (GODEBUG изменён после включения)"
+                }
+            } else {
+                "выключено"
+            };
+            println!("Исправление обрывов TLS: {note}");
+            if status.current.is_empty() {
+                println!("  GODEBUG не задан");
+            } else {
+                println!("  GODEBUG={}", status.current);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Не удалось прочитать исправление TLS: {e}");
+            1
+        }
     }
 }
 
