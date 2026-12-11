@@ -5,13 +5,21 @@
 //! The CLI is the same Go client the IDE and the language server use, so this
 //! exercises the real DNS route and TLS path instead of a synthetic probe.
 
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use windows_sys::Win32::Foundation::{
+    SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 use crate::{effects, installations, ls_log};
 
@@ -39,7 +47,7 @@ struct Output {
 }
 
 pub fn run(all: bool, stress: bool) -> u8 {
-    let agy = match find_agy() {
+    let agy = match find_agy(&installations::NativeFs) {
         Ok(path) => path,
         Err(error) => {
             eprintln!("Проверка моделей: {error}");
@@ -151,40 +159,28 @@ pub fn run(all: bool, stress: bool) -> u8 {
          перегрузка или лимит — {capacity}."
     );
     if transport > 0 {
-        println!(
-            "Обрывы TLS/HTTP: примените исправление TLS (fix) и полностью перезапустите Antigravity."
-        );
+        println!("Проверьте соединение и настройки TLS (fix status). Команда fix меняет GODEBUG для всего профиля.");
     }
     if capacity > 0 {
         println!("Перегрузка: выберите другую модель или повторите проверку позже.");
     }
-    if failed == 0 && transport == 0 {
-        println!("Модели отвечают стабильно.");
+    if failed == 0 && transport == 0 && capacity == 0 {
+        println!("Все проверенные модели ответили.");
     }
     u8::from(failed > 0 || transport > 0)
 }
 
 /// Locate `agy.exe` from the same installations the file patcher uses.
-fn find_agy() -> Result<PathBuf, String> {
-    if let Ok(installs) = installations::discover() {
-        for install in &installs {
-            if install.label == "Antigravity CLI" {
-                let path = install.path.join("agy.exe");
-                if path.is_file() {
-                    return Ok(path);
-                }
-            }
-        }
-        for install in &installs {
-            let path = install.path.join("agy.exe");
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let path = PathBuf::from(local).join("agy").join("bin").join("agy.exe");
-        if path.is_file() {
+pub(crate) fn find_agy(fs: &impl installations::FsRead) -> Result<PathBuf, String> {
+    let mut installs = installations::discover_with(fs).map_err(|e| e.to_string())?;
+    // Discovery already includes LOCALAPPDATA\agy\bin when permitted.
+    // Keep the explicit search scope and the reparse-point checks on launch.
+    installs.sort_by_key(|install| install.label != "Antigravity CLI");
+    for install in installs {
+        let path = install.path.join("agy.exe");
+        if installations::checked_kind(fs, &install.path, &path).map_err(|e| e.to_string())?
+            == Some(installations::EntryKind::File)
+        {
             return Ok(path);
         }
     }
@@ -247,7 +243,8 @@ fn selected_model(models: &[Model]) -> Option<&Model> {
         .join("antigravity-cli")
         .join("settings.json");
     let text = std::fs::read_to_string(path).ok()?;
-    let wanted = json_string(&text, "model")?;
+    let settings: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let wanted = settings.get("model")?.as_str()?;
     models
         .iter()
         .find(|model| model.label == wanted || model.id == wanted)
@@ -272,31 +269,48 @@ fn check_model(
     use_user_godebug(&mut command);
     let started = Instant::now();
     let output = run_with_timeout(command, limit)?;
-    let elapsed = started.elapsed();
-    let text = format!("{}\n{}", output.stdout, output.stderr);
-    let json = result_line(&text);
-    let chars = json_string(json, "response").map_or(0, |response| response.chars().count());
-    match json_string(json, "status").as_deref() {
-        Some("SUCCESS") => Ok((elapsed, chars)),
+    response_length(&output).map(|chars| (started.elapsed(), chars))
+}
+
+fn response_length(output: &Output) -> Result<usize, String> {
+    let result = result_object(&output.stdout).or_else(|| result_object(&output.stderr));
+    let field = |key: &str| result.as_ref()?.get(key)?.as_str();
+    match field("status") {
         Some("ERROR") => {
-            let error = json_string(json, "error")
-                .or_else(|| json_string(json, "message"))
-                .unwrap_or_else(|| one_line(&text));
-            Err(explain(&error))
+            let error = field("error")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| result.as_ref()?.pointer("/error/message")?.as_str())
+                .or_else(|| field("message"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("CLI сообщил об ошибке модели.");
+            Err(explain(error))
         }
-        _ if output.status.success() && !output.stdout.trim().is_empty() => Ok((elapsed, chars)),
-        _ => Err(explain(&one_line(&text))),
+        _ if !output.status.success() => {
+            let detail = one_line(&output.stderr);
+            if detail.is_empty() || detail.starts_with('{') {
+                Err(format!("CLI завершился с ошибкой ({})", output.status))
+            } else {
+                Err(explain(&detail))
+            }
+        }
+        Some("SUCCESS") => field("response")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().count())
+            .ok_or_else(|| "Модель не вернула текст ответа.".to_owned()),
+        _ => Err("CLI не вернул ожидаемый JSON с результатом проверки.".into()),
     }
 }
 
-/// The CLI writes its one-line result object after any progress output. Read
-/// the last such line so a `"status"` inside the model's answer cannot be
-/// mistaken for the result field.
-fn result_line(text: &str) -> &str {
-    text.lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with('{'))
-        .unwrap_or(text)
+/// Progress messages can surround the final, one-line JSON result.
+fn result_object(text: &str) -> Option<Value> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let parse = |s: &str| {
+        let value: Value = serde_json::from_str(s).ok()?;
+        value.get("status")?;
+        Some(value)
+    };
+    parse(text).or_else(|| text.lines().rev().map(str::trim).find_map(parse))
 }
 
 /// A check run from a stale shell must still see the user-wide fix that
@@ -352,7 +366,29 @@ fn one_line(text: &str) -> String {
         .to_string()
 }
 
+// Redirecting agy's streams alone can still pass a second copy of the
+// caller's pipes to its descendants. That blocks the shell waiting for EOF.
+fn prevent_inheritance(handle: RawHandle) -> io::Result<()> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Ok(());
+    }
+    // Change just the inheritance flag of this process's handle.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn run_with_timeout(mut command: Command, limit: Duration) -> Result<Output, String> {
+    for (handle, terminal) in [
+        (io::stdin().as_raw_handle(), io::stdin().is_terminal()),
+        (io::stdout().as_raw_handle(), io::stdout().is_terminal()),
+        (io::stderr().as_raw_handle(), io::stderr().is_terminal()),
+    ] {
+        if !terminal {
+            prevent_inheritance(handle).map_err(|e| format!("настройка потоков CLI: {e}"))?;
+        }
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -364,100 +400,63 @@ fn run_with_timeout(mut command: Command, limit: Duration) -> Result<Output, Str
             command.get_program().to_string_lossy()
         )
     })?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let stdout_reader = thread::spawn(move || read_all(stdout));
-    let stderr_reader = thread::spawn(move || read_all(stderr));
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_reader.join().unwrap_or_default();
-                let stderr = stderr_reader.join().unwrap_or_default();
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            Ok(None) => {
-                if started.elapsed() >= limit {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // A killed CLI can leave a language-server child holding
-                    // the pipes. Do not join readers that may never see EOF;
-                    // the threads die with this process, and a timeout is
-                    // already a failed check.
-                    return Err(format!("таймаут {} с", limit.as_secs()));
-                }
-                thread::sleep(Duration::from_millis(40));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("ожидание CLI: {error}"));
-            }
+    let result = (|| loop {
+        let status = child.try_wait().map_err(|e| format!("ожидание CLI: {e}"))?;
+        let out = read_available(child.stdout.as_mut().unwrap(), &mut stdout)
+            .map_err(|e| format!("чтение stdout CLI: {e}"))?;
+        let err = read_available(child.stderr.as_mut().unwrap(), &mut stderr)
+            .map_err(|e| format!("чтение stderr CLI: {e}"))?;
+        if let Some(status) = status {
+            return Ok(Output {
+                status,
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            });
         }
+        if started.elapsed() >= limit {
+            return Err(format!("таймаут {} с", limit.as_secs()));
+        }
+        if out + err == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    if result.is_err() && child.kill().is_ok() {
+        let _ = child.wait();
     }
+    result
 }
 
-fn read_all(pipe: Option<impl Read>) -> String {
-    let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut bytes);
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// A JSON string value, enough for the CLI's one-line result. The last
-/// occurrence wins, because progress output may precede the result object.
-fn json_string(text: &str, key: &str) -> Option<String> {
-    let marker = format!("\"{key}\"");
-    let at = text.rfind(&marker)?;
-    let bytes = text.as_bytes();
-    let mut index = at + marker.len();
-    while index < bytes.len() && bytes[index] != b':' {
-        index += 1;
-    }
-    index += 1;
-    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-        index += 1;
-    }
-    if bytes.get(index) != Some(&b'"') {
-        return None;
-    }
-    index += 1;
-    let mut out = Vec::new();
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => return Some(String::from_utf8_lossy(&out).into_owned()),
-            b'\\' => {
-                index += 1;
-                match bytes.get(index).copied()? {
-                    b'"' => out.push(b'"'),
-                    b'\\' => out.push(b'\\'),
-                    b'/' => out.push(b'/'),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0c),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'u' => {
-                        let hex = text.get(index + 1..index + 5)?;
-                        let code = u16::from_str_radix(hex, 16).ok()?;
-                        let ch = char::from_u32(u32::from(code))?;
-                        let mut encoded = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
-                        index += 4;
-                    }
-                    _ => return None,
-                }
-            }
-            byte => out.push(byte),
+// A language server may inherit both write handles and outlive the CLI. Read
+// only bytes already buffered, even on the final pass after the CLI has exited.
+fn read_available(pipe: &mut (impl Read + AsRawHandle), bytes: &mut Vec<u8>) -> io::Result<usize> {
+    use std::ptr::null_mut;
+    const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+    let mut available = 0;
+    // The pipe stays open for this call and this function is its only reader.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(0);
         }
-        index += 1;
+        return Err(error);
     }
-    None
+    if bytes.len() + available as usize > MAX_OUTPUT {
+        return Err(io::Error::other("вывод CLI превышает 4 МиБ"));
+    }
+    pipe.take(u64::from(available)).read_to_end(bytes)
 }
 
 // --- Log delta -------------------------------------------------------------
@@ -465,14 +464,14 @@ fn json_string(text: &str, key: &str) -> Option<String> {
 /// Every log the check may append to. `candidate_logs` returns only the
 /// newest CLI session, but each `agy --print` starts a new session file, so
 /// the whole directory is listed here and compared by size afterwards.
-fn log_sizes() -> Vec<(PathBuf, u64)> {
+fn log_sizes() -> BTreeMap<PathBuf, u64> {
     let mut paths = ls_log::candidate_logs().0;
     if let Some(home) = std::env::var_os("USERPROFILE") {
-        let dir = PathBuf::from(home)
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("log");
-        if let Ok(entries) = std::fs::read_dir(dir) {
+        for product in ["antigravity-cli", "antigravity"] {
+            let dir = Path::new(&home).join(".gemini").join(product).join("log");
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name();
@@ -487,30 +486,22 @@ fn log_sizes() -> Vec<(PathBuf, u64)> {
     paths.dedup();
     paths
         .into_iter()
-        .filter_map(|path| std::fs::metadata(&path).ok().map(|meta| (path, meta.len())))
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            meta.is_file().then_some((path, meta.len()))
+        })
         .collect()
 }
 
-fn report_log_errors(before: &[(PathBuf, u64)], elapsed: Duration) -> (usize, usize) {
+fn report_log_errors(before: &BTreeMap<PathBuf, u64>, elapsed: Duration) -> (usize, usize) {
     let mut transport = 0usize;
     let mut capacity = 0usize;
     // Clock rounding and the few seconds before the CLI opens its log are
     // harmless; the hard link is what makes old lines look new.
     let window = elapsed.saturating_add(Duration::from_secs(10));
     for (path, length) in log_sizes() {
-        let old = before
-            .iter()
-            .find(|(known, _)| *known == path)
-            .map_or(0, |(_, length)| *length);
-        // A smaller file was rotated or truncated; read it from the start.
-        let old = if length > old {
-            old
-        } else if old > 0 {
-            0
-        } else {
-            continue;
-        };
-        let Some(text) = new_bytes(&path, old) else {
+        let previous = before.get(&path).copied().unwrap_or(0);
+        let Some(text) = new_bytes(&path, previous, length) else {
             continue;
         };
         for line in text.lines() {
@@ -533,12 +524,13 @@ fn report_log_errors(before: &[(PathBuf, u64)], elapsed: Duration) -> (usize, us
     (transport, capacity)
 }
 
-fn new_bytes(path: &Path, offset: u64) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    if length <= offset {
+fn new_bytes(path: &Path, previous: u64, length: u64) -> Option<String> {
+    if length == previous || length == 0 {
         return None;
     }
+    // A shorter file was rotated or truncated. Only then restart at byte zero.
+    let offset = if previous > length { 0 } else { previous };
+    let mut file = File::open(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut bytes = Vec::new();
     file.take(length - offset).read_to_end(&mut bytes).ok()?;
@@ -571,19 +563,84 @@ mod tests {
     }
 
     #[test]
-    fn json_fields_survive_escapes_and_trailing_output() {
-        let text = r#"{"status":"ERROR","error":"first\nsecond \"quoted\"","response":""}"#;
-        assert_eq!(json_string(text, "status").as_deref(), Some("ERROR"));
-        assert_eq!(
-            json_string(text, "error").as_deref(),
-            Some("first\nsecond \"quoted\"")
-        );
-        assert_eq!(json_string(text, "missing"), None);
-        let with_prefix = format!("Fetching...\n{}", r#"{"status":"SUCCESS"}"#);
-        assert_eq!(
-            json_string(&with_prefix, "status").as_deref(),
-            Some("SUCCESS")
-        );
+    fn model_check_requires_a_real_response_and_successful_exit() {
+        use std::os::windows::process::ExitStatusExt;
+        let check = |code, stdout: &str| {
+            response_length(&Output {
+                status: ExitStatus::from_raw(code),
+                stdout: stdout.into(),
+                stderr: r#"{"level":"debug"}"#.into(),
+            })
+        };
+        let success =
+            r#"{"status":"SUCCESS","response":"OK\uD83D\uDE80","meta":{"status":"ERROR"}}"#;
+        assert_eq!(check(0, &format!("Fetching...\n{success}\ndone")), Ok(3));
+        assert!(check(1, success).is_err());
+        for invalid in [
+            "Fetching...",
+            r#"{"status":"SUCCESS","response":" \n"}"#,
+            r#"{"status":"SUCCESS"}"#,
+            r#"{"status":"UNKNOWN","response":"OK"}"#,
+            r#"{"meta":{"status":"SUCCESS","response":"OK"}}"#,
+            r#"{"status":"SUCCESS","response":"OK""#,
+        ] {
+            assert!(check(0, invalid).is_err(), "{invalid}");
+        }
+        let failure = r#"{"status":"ERROR","error":"first\nsecond \"quoted\"","response":""}"#;
+        assert_eq!(check(0, failure), Err("first".into()));
+        assert_eq!(check(1, failure), Err("first".into()));
+        let nested = r#"{"status":"ERROR","error":{"message":"unexpected EOF"}}"#;
+        assert_eq!(check(0, nested), Err("обрыв соединения (EOF)".into()));
+    }
+
+    #[test]
+    fn caller_pipe_is_not_inherited_by_the_cli() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+        let (_reader, writer) = io::pipe().unwrap();
+        let handle = writer.as_raw_handle();
+        let mut flags = 0;
+        // The writer owns this test pipe throughout the flag changes.
+        unsafe {
+            assert_ne!(
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT),
+                0
+            );
+            assert_ne!(GetHandleInformation(handle, &mut flags), 0);
+        }
+        assert_ne!(flags & HANDLE_FLAG_INHERIT, 0);
+        prevent_inheritance(handle).unwrap();
+        assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+    }
+
+    #[test]
+    fn read_available_does_not_wait_for_an_inherited_writer_to_close() {
+        use std::io::Write;
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        let mut bytes = vec![];
+        writer.write_all(b"result").unwrap();
+        assert_eq!(read_available(&mut reader, &mut bytes).unwrap(), 6);
+        assert_eq!(read_available(&mut reader, &mut bytes).unwrap(), 0);
+        drop(writer);
+        assert_eq!(read_available(&mut reader, &mut bytes).unwrap(), 0);
+        assert_eq!(bytes, b"result");
+    }
+
+    #[test]
+    fn unchanged_logs_are_skipped_and_only_truncation_resets_the_offset() {
+        use std::fs;
+        let path = std::env::temp_dir().join(format!("ag-log-delta-{}.log", std::process::id()));
+        use std::io::Write;
+        File::create_new(&path)
+            .unwrap()
+            .write_all(b"old\nnew\n")
+            .unwrap();
+        assert_eq!(new_bytes(&path, 8, 8), None);
+        assert_eq!(new_bytes(&path, 4, 8).as_deref(), Some("new\n"));
+        assert_eq!(new_bytes(&path, 0, 8).as_deref(), Some("old\nnew\n"));
+        fs::write(&path, "next\n").unwrap();
+        assert_eq!(new_bytes(&path, 8, 5).as_deref(), Some("next\n"));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

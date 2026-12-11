@@ -54,14 +54,19 @@ def snapshot(root):
     while pending:
         path = pending.pop()
         info = path.lstat()
-        if info.st_file_attributes & 0x400:
+        attributes = info.st_file_attributes
+        if attributes & 0x400:
             data = ("link", info.st_size, os.readlink(path))
         elif path.is_dir():
             data = ("dir", info.st_size, None)
+            # On fresh NTFS directories lstat can briefly include an extra
+            # directory bit even between two snapshots with no child process.
+            # Keep FILE_ATTRIBUTE_DIRECTORY, timestamps and all file attributes.
+            attributes &= ~0x10000000
             pending.extend(path.iterdir())
         else:
             data = ("file", info.st_size, sha256(path.read_bytes()).hexdigest())
-        tree[str(path.relative_to(root))] = (*data, info.st_mtime_ns, info.st_file_attributes)
+        tree[str(path.relative_to(root))] = (*data, info.st_mtime_ns, attributes)
     return tree
 
 

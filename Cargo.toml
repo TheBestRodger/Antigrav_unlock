@@ -6,6 +6,7 @@ description = "Console unlocker/patcher for Antigravity (Windows x64)"
 
 [dependencies]
 regex = "1"
+serde_json = "1"
 
 [profile.release]
 opt-level = "z"
@@ -13,3 +14,6 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Pipes", "Win32_System_Threading", "Win32_Security"] }

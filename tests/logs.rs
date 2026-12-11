@@ -35,7 +35,18 @@ fn logs_omits_verification_secrets_and_reports_locked_file() {
         time[1], time[3], time[4], time[5], time[6]
     );
     let body = r#"{"reason":"VALIDATION_REQUIRED","validation_url":"https://accounts.google.com/verify?token=PRIVATE-TEST-TOKEN"}"#;
-    fs::write(&log, format!("{stamp} 1 fixture.go:1] {body}\n")).unwrap();
+    let reason = r#""reason": "UNSUPPORTED_LOCATION""#;
+    let compact = r#"{"reason":"UNSUPPORTED_LOCATION"}"#;
+    fs::write(
+        &log,
+        format!(
+            "{reason}\n\
+             {stamp} 1 fixture.go:1] {body}\n\
+             {stamp} 1 fixture.go:2] PERMISSION_DENIED (code 403): {{\n  {reason}\n}}\n\
+             {stamp} 1 fixture.go:3] {compact}\n"
+        ),
+    )
+    .unwrap();
 
     let mut cli = Command::new(env!("CARGO_BIN_EXE_antigravity-unlock"));
     cli.env("APPDATA", &profile.0)
@@ -46,6 +57,9 @@ fn logs_omits_verification_secrets_and_reports_locked_file() {
     assert!(result.stderr.is_empty());
     let text = String::from_utf8(result.stdout).unwrap();
     assert!(text.contains("Запрос проверки аккаунта"));
+    // Both windows count the two stamped entries. The orphaned first line
+    // has no timestamp and must not be attributed to either one.
+    assert_eq!(text.matches("региональный отказ — 2,").count(), 2, "{text}");
     assert!(!text.contains("https://") && !text.contains("PRIVATE-TEST-TOKEN"));
 
     let _locked = fs::OpenOptions::new()

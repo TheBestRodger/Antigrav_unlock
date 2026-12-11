@@ -99,6 +99,50 @@ fn locked_and_missing_preview_are_read_only() {
 }
 
 #[test]
+fn missing_standalone_client_reports_its_remaining_backup() {
+    let mut fs = Fixture::new();
+    fs.nodes.remove(Path::new(TARGET));
+    let backup = crate::recovery::backup_path(Path::new(TARGET));
+    fs.nodes.insert(backup.clone(), EntryKind::File);
+    let error = crate::modelcheck::find_agy(&fs).unwrap_err();
+    assert!(error.contains(backup.to_str().unwrap()), "{error}");
+}
+
+#[test]
+fn check_respects_the_installation_scope_and_rejects_linked_clients() {
+    let mut fs = Fixture::new();
+    assert_eq!(crate::modelcheck::find_agy(&fs).unwrap(), Path::new(TARGET));
+    fs.nodes.remove(Path::new(TARGET));
+    assert!(crate::modelcheck::find_agy(&fs).is_err());
+    // An IDE marker identifies the installation before discovery sees agy.exe.
+    fs.nodes
+        .insert(Path::new(ROOT).join("Antigravity.exe"), EntryKind::File);
+    fs.nodes.insert(TARGET.into(), EntryKind::Reparse);
+    let error = crate::modelcheck::find_agy(&fs).unwrap_err();
+    assert!(error.contains(TARGET), "{error}");
+}
+
+#[test]
+fn unlock_stops_before_unavailable_or_failed_steps_can_cause_more_changes() {
+    use crate::cli::Command::{DnsOn, FixOn, Patch};
+    assert_eq!(crate::unlock_cmd(false, |_| panic!("unexpected change")), 1);
+    for (failure, expected) in [
+        (Some(Patch), vec![Patch]),
+        (Some(DnsOn), vec![Patch, DnsOn]),
+        (Some(FixOn), vec![Patch, DnsOn, FixOn]),
+        (None, vec![Patch, DnsOn, FixOn]),
+    ] {
+        let mut steps = vec![];
+        let code = crate::unlock_cmd(true, |step| {
+            steps.push(step);
+            u8::from(Some(step) == failure)
+        });
+        assert_eq!(steps, expected);
+        assert_eq!(code, u8::from(failure.is_some()));
+    }
+}
+
+#[test]
 fn invalid_arguments_and_help_never_enter_a_system_handler() {
     for cmd in [
         "unpatch", "revert", "unlock", "dns on", "dns off", "elevate", "status",

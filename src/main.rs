@@ -80,7 +80,7 @@ fn execute(command: cli::Command) -> u8 {
         Logs => log_report::print(),
         Patch => patch_cmd(),
         Restore => unpatch_cmd(),
-        Unlock => unlock_cmd(),
+        Unlock => unlock_cmd(utils::is_admin(), execute),
         DnsStatus => status_cmd(false),
         DnsOn => dns_change(true),
         DnsOff => dns_change(false),
@@ -105,7 +105,7 @@ fn menu() -> u8 {
         println!("Antigravity Unlocker {VERSION}");
         println!("  1. Разблокировать Antigravity (патч клиента)");
         println!("  2. Включить DNS-маршрут для РФ (нужен администратор)");
-        println!("  3. Разблокировать полностью (патч клиента + DNS + исправление TLS)");
+        println!("  3. Разблокировать полностью (патч клиента + DNS + исправление TLS, нужен администратор)");
         println!("  4. Проверить состояние");
         println!("  5. Откатить патч клиента");
         println!("  6. Выключить DNS-маршрут");
@@ -139,7 +139,7 @@ fn menu() -> u8 {
                 press_enter();
             }
             "3" => {
-                unlock_cmd();
+                execute(cli::Command::Unlock);
                 press_enter();
             }
             "4" => {
@@ -275,18 +275,12 @@ fn status_summary(
         }
     }
     match tls {
-        Ok(status) if status.active => {
-            let note = if !status.owned {
-                "включено (GODEBUG задан вручную)"
-            } else if status.unchanged {
-                "включено"
-            } else {
-                "включено (GODEBUG изменён после включения)"
-            };
-            writeln!(out, "Исправление обрывов TLS: {note}")?;
-            writeln!(out, "  GODEBUG={}", status.current)?;
+        Ok(status) => {
+            writeln!(out, "Исправление обрывов TLS: {}", status.label())?;
+            if status.active {
+                writeln!(out, "  GODEBUG={}", status.current)?;
+            }
         }
-        Ok(_) => writeln!(out, "Исправление обрывов TLS: выключено")?,
         Err(e) => {
             writeln!(err, "Не удалось проверить исправление TLS: {e}")?;
             code = 1;
@@ -409,32 +403,27 @@ fn unpatch_cmd() -> u8 {
 }
 
 #[cfg(windows)]
-fn unlock_cmd() -> u8 {
-    let patch_code = patch_cmd();
-    println!();
-    let dns_code = dns_change(true);
-    println!();
-    let tls_code = tls_change(true);
-    if patch_code == 0 && dns_code == 0 && tls_code == 0 {
-        println!();
-        println!("Изменения клиента, DNS и исправление TLS применены.");
-        0
-    } else {
-        let label = |code| {
-            if code == 0 {
-                "готово"
-            } else {
-                "есть ошибки (подробности выше)"
-            }
-        };
-        eprintln!(
-            "Итог: файлы клиента — {}, DNS — {}, исправление TLS — {}.",
-            label(patch_code),
-            label(dns_code),
-            label(tls_code)
-        );
-        1
+fn unlock_cmd(admin: bool, mut run: impl FnMut(cli::Command) -> u8) -> u8 {
+    if !admin {
+        eprintln!("Для unlock нужны права администратора из-за настройки DNS. Ничего не изменено.");
+        return 1;
     }
+    if run(cli::Command::Patch) != 0 {
+        eprintln!("Ошибка изменения файлов клиента. Настройка DNS и GODEBUG пропущена.");
+        return 1;
+    }
+    if run(cli::Command::DnsOn) != 0 {
+        eprintln!(
+            "Ошибка настройки DNS. Изменения клиента сохранены. Настройка GODEBUG пропущена."
+        );
+        return 1;
+    }
+    if run(cli::Command::FixOn) != 0 {
+        eprintln!("Ошибка настройки GODEBUG. Изменения клиента и DNS сохранены.");
+        return 1;
+    }
+    println!("Изменения клиента, DNS и исправление TLS применены.");
+    0
 }
 
 #[cfg(windows)]
@@ -460,18 +449,7 @@ fn tls_change(enabled: bool) -> u8 {
 fn fix_status_cmd() -> u8 {
     match tlsfix::status() {
         Ok(status) => {
-            let note = if status.active {
-                if !status.owned {
-                    "включено (GODEBUG задан вручную)"
-                } else if status.unchanged {
-                    "включено"
-                } else {
-                    "включено (GODEBUG изменён после включения)"
-                }
-            } else {
-                "выключено"
-            };
-            println!("Исправление обрывов TLS: {note}");
+            println!("Исправление обрывов TLS: {}", status.label());
             if status.current.is_empty() {
                 println!("  GODEBUG не задан");
             } else {

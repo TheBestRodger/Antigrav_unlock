@@ -9,7 +9,11 @@ $ErrorActionPreference = 'Stop'
 # Common parameters such as -ErrorAction and -Confirm work as on the real cmdlets.
 function Assert-Admin {}
 function Assert-ClearClient {}
-function Assert-Resolver { param([string] $Server) }
+function Get-Process { [CmdletBinding()] param([string] $Name) }
+function Assert-Resolver {
+    param([string] $Server)
+    if ($script:ResolverFails) { throw 'Fixture: resolver unavailable.' }
+}
 function Assert-WindowsResolution {
     if ($script:LookupFails) { throw 'Simulated Windows DNS failure.' }
 }
@@ -88,7 +92,9 @@ function Remove-DnsClientNrptRule {
 function Get-ScheduledTask {
     [CmdletBinding()]
     param([string] $TaskName, [string] $TaskPath)
+    if ($script:TaskReadFails) { throw 'Fixture: scheduled tasks unavailable.' }
     foreach ($task in $script:LegacyTasks) {
+        if ($TaskPath -and $TaskPath -ne $task.TaskPath) { continue }
         if (-not $TaskName -or $task.TaskName -eq $TaskName) { $task }
     }
 }
@@ -97,7 +103,7 @@ function Disable-ScheduledTask {
     [CmdletBinding()]
     param([string] $TaskName, [string] $TaskPath)
     foreach ($task in $script:LegacyTasks) {
-        if ($task.TaskName -eq $TaskName) {
+        if ($task.TaskName -eq $TaskName -and $task.TaskPath -eq $TaskPath) {
             $task.State = 'Disabled'
             $script:DisabledTasks++
             return
@@ -114,6 +120,8 @@ function Reset-FakeDns {
     $script:PolicyReadFails = $false
     $script:FailedDohCleanup = ''
     $script:LookupFails = $false
+    $script:ResolverFails = $false
+    $script:TaskReadFails = $false
     $script:ExtraPolicies = @()
     $script:DohMarkers = @{}
     $script:NamedReads = 0
@@ -176,6 +184,13 @@ Reset-FakeDns
 $script:LookupFails = $true
 Assert-Fails { Enable-AntigravityDns -Server $resolver } 'A failed native DNS lookup must prevent setup.'
 Assert-True ($script:Added -eq 1 -and $script:Removed -eq 1 -and $script:FakeRules.Count -eq 0) 'A DNS failure left a partial installation.'
+Assert-True ($script:DohMarkers.Count -eq 0) 'Failed enable retained a newly created DoH marker.'
+
+Reset-FakeDns
+$script:DohMarkers[$resolver] = $true
+$script:LookupFails = $true
+Assert-Fails { Enable-AntigravityDns -Server $resolver } 'The failing lookup must abort setup.'
+Assert-True ($script:DohMarkers.ContainsKey($resolver) -and $script:FakeRules.Count -eq 0) 'Rollback removed a pre-existing DoH marker.'
 
 Reset-FakeDns
 Enable-AntigravityDns -Server $resolver | Out-Null
@@ -222,7 +237,7 @@ $legacyTask = {
         TaskName = 'AG Unlocker DNS'
         TaskPath = '\'
         State    = 'Ready'
-        Actions  = @([pscustomobject]@{ Execute = 'C:\ProgramData\AGUnlocker\ag_dns.exe' })
+        Actions  = @([pscustomobject]@{ Execute = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'AGUnlocker\ag_dns.exe' })
     })
 }
 
@@ -240,8 +255,40 @@ Assert-True ($script:FakeRules.Count -eq 0) 'Rollback left a rule behind.'
 
 Reset-FakeDns
 $edited = Add-DnsClientNrptRule -Namespace $expected -NameServers $otherResolver -Comment 'AG_UNLOCKER_NRPT_V2' -PassThru
+$script:LegacyTasks = & $legacyTask
 Assert-Fails { Enable-AntigravityDns -Server $resolver } 'A modified legacy rule must block Enable.'
 Assert-True ($script:FakeRules.ContainsKey($edited.Name) -and $script:Added -eq 1 -and $script:Removed -eq 0) 'A modified legacy rule was removed or a new rule was written.'
+Assert-Fails { Disable-AntigravityDns } 'An edited rule must stop cleanup before it changes the task.'
+Assert-True ($script:DisabledTasks -eq 0) 'An edited legacy rule left its task disabled.'
+
+Reset-FakeDns
+$script:LegacyTasks = & $legacyTask
+$script:LegacyTasks.TaskPath = '\OtherProduct\'
+Disable-AntigravityDns | Out-Null
+Assert-True ($script:DisabledTasks -eq 0) 'A task outside the legacy task folder was disabled.'
+
+Reset-FakeDns
+$script:LegacyTasks = & $legacyTask
+$script:LegacyTasks.Actions += [pscustomobject]@{ ClassId = 'OtherAction' }
+Assert-Fails { Disable-AntigravityDns } 'A task with an unrelated action must be kept.'
+$script:LegacyTasks.Actions = @([pscustomobject]@{ Execute = 'C:\OtherProduct\ag_dns.exe' })
+Assert-Fails { Disable-AntigravityDns } 'A task running a different program with the same filename must be kept.'
+Assert-True ($script:DisabledTasks -eq 0) 'An edited legacy task was disabled.'
+
+Reset-FakeDns
+$script:TaskReadFails = $true
+Assert-Fails { Show-RouteStatus } 'Task inventory failure must not look like clean DNS settings.'
+
+Reset-FakeDns
+$legacyRule = Add-DnsClientNrptRule -Namespace $expected -NameServers '127.0.0.53' -Comment 'AG_UNLOCKER_NRPT_V2' -PassThru
+$script:LegacyTasks = & $legacyTask
+$script:ResolverFails = $true
+Assert-Fails { Enable-AntigravityDns -Server $resolver } 'Failed resolver check must block legacy migration.'
+Assert-True ($script:DisabledTasks -eq 0 -and $script:Removed -eq 0) 'Failed network preflight changed existing settings.'
+$script:ResolverFails = $false
+$script:PolicyReadFails = $true
+Assert-Fails { Enable-AntigravityDns -Server $resolver } 'A policy read failure must stop setup.'
+Assert-True ($script:DisabledTasks -eq 0 -and $script:Removed -eq 0) 'Failed policy read changed existing settings.'
 
 Reset-FakeDns
 $legacyRule = Add-DnsClientNrptRule -Namespace $expected -NameServers '127.0.0.53' -Comment 'AG_UNLOCKER_NRPT_V2' -PassThru

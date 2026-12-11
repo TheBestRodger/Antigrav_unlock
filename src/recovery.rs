@@ -14,6 +14,9 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const REPARSE_POINT: u32 = 0x400;
+const DELETE: u32 = 0x0001_0000;
+const READ_DELETE: u32 = 0x8000_0000 | DELETE;
+const WRITE_DELETE: u32 = 0x4000_0000 | DELETE;
 
 // Hold the directories without FILE_SHARE_DELETE in parent-first order. An
 // updater cannot substitute a junction between validation and a path operation.
@@ -159,7 +162,8 @@ pub fn discard_stale(root: &Path, path: &Path, current: &[u8]) -> Result<bool, S
     let _parents =
         hold_parents(root, path).map_err(|e| format!("проверка {}: {e}", path.display()))?;
     check_target(root, &bak).map_err(|e| format!("проверка {}: {e}", bak.display()))?;
-    const READ_DELETE: u32 = 0x8000_0000 | 0x0001_0000;
+    effects::check("open for removal", &bak)
+        .map_err(|e| format!("открытие {}: {e}", bak.display()))?;
     let mut f = match OpenOptions::new()
         .access_mode(READ_DELETE)
         .share_mode(0)
@@ -174,6 +178,10 @@ pub fn discard_stale(root: &Path, path: &Path, current: &[u8]) -> Result<bool, S
     if record_state(&bak, current, &bytes)? != RecordState::Stale {
         return Ok(false);
     }
+    // The updater may have replaced the file again since the caller read it.
+    // The record may now be the only way to restore the file on disk.
+    let _current = verified_target(path, current)
+        .map_err(|e| format!("проверка {}: {e}. Копия сохранена.", path.display()))?;
     retire(&f, &bak).map_err(|e| format!("удаление устаревшей копии {}: {e}", bak.display()))?;
     Ok(true)
 }
@@ -285,46 +293,60 @@ fn read_record(file: &mut File, path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// Only a file created by this call may be retired on write or flush failure.
+// Never remove a colliding record by path, even if it is unreadable.
+fn create_record(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<File> {
+    let mut file = effects::create_new(
+        path,
+        OpenOptions::new().access_mode(WRITE_DELETE).share_mode(0),
+    )?;
+    let written = write(&mut file).and_then(|()| {
+        effects::check("sync", path)?;
+        file.sync_all()
+    });
+    if let Err(cause) = written {
+        retire(&file, path).map_err(|e| {
+            io::Error::other(format!("{cause}. Не удалось удалить неполную копию: {e}"))
+        })?;
+        return Err(cause);
+    }
+    Ok(file)
+}
+
 pub fn apply(root: &Path, path: &Path, original: &[u8], result: &[u8]) -> Result<(), String> {
     let bak = backup_path(path);
     let _parents =
         hold_parents(root, path).map_err(|e| format!("проверка {}: {e}", path.display()))?;
     check_target(root, &bak).map_err(|e| format!("проверка {}: {e}", bak.display()))?;
     let result_hash = sha256(result).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?;
-    let _locked_record =
-        match effects::create_new(&bak, OpenOptions::new().write(true).share_mode(0)) {
-            Ok(mut f) => {
-                let original_hash =
-                    sha256(original).map_err(|e| format!("SHA-256 {}: {e}", path.display()))?;
-                for part in [MAGIC, &original_hash, &result_hash, original] {
-                    effects::check("write", &bak)
-                        .and_then(|()| f.write_all(part))
-                        .map_err(|e| format!("запись {}: {e}. Цель не заменена.", bak.display()))?;
-                }
-                effects::check("sync", &bak)
-                    .and_then(|()| f.sync_all())
-                    .map_err(|e| format!("сохранение {}: {e}. Цель не заменена.", bak.display()))?;
-                f
+    let _locked_record = match create_record(&bak, |f| {
+        let original_hash = sha256(original)?;
+        for part in [MAGIC, &original_hash, &result_hash, original] {
+            effects::check("write", &bak)?;
+            f.write_all(part)?;
+        }
+        Ok(())
+    }) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(OPEN_REPARSE_POINT)
+                .open(&bak)
+                .map_err(|e| format!("чтение {}: {e}", bak.display()))?;
+            let bytes = read_record(&mut f, &bak)?;
+            let record = parse(&bak, &bytes)?;
+            if record.original != original || record.result_hash != result_hash {
+                return Err(conflict(
+                    path,
+                    "существующая копия относится к другому содержимому",
+                ));
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let mut f = OpenOptions::new()
-                    .read(true)
-                    .share_mode(0)
-                    .custom_flags(OPEN_REPARSE_POINT)
-                    .open(&bak)
-                    .map_err(|e| format!("чтение {}: {e}", bak.display()))?;
-                let bytes = read_record(&mut f, &bak)?;
-                let record = parse(&bak, &bytes)?;
-                if record.original != original || record.result_hash != result_hash {
-                    return Err(conflict(
-                        path,
-                        "существующая копия относится к другому содержимому",
-                    ));
-                }
-                f
-            }
-            Err(e) => return Err(format!("создание {}: {e}", bak.display())),
-        };
+            f
+        }
+        Err(e) => return Err(format!("создание {}: {e}", bak.display())),
+    };
     replace(root, path, original, result)
 }
 
@@ -355,7 +377,6 @@ pub fn restore(root: &Path, path: &Path, current: &[u8]) -> Result<bool, String>
     let _parents =
         hold_parents(root, path).map_err(|e| format!("проверка {}: {e}", path.display()))?;
     check_target(root, &bak).map_err(|e| format!("проверка {}: {e}", bak.display()))?;
-    const READ_DELETE: u32 = 0x8000_0000 | 0x0001_0000;
     effects::check("open for removal", &bak)
         .map_err(|e| format!("открытие {}: {e}", bak.display()))?;
     let mut f = match OpenOptions::new()
@@ -504,6 +525,62 @@ mod tests {
     }
 
     #[test]
+    fn server_logs_are_never_patched_but_old_records_can_still_be_restored() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("resources/bin");
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("language_server.log");
+        let original = b"log message: ineligible";
+        fs::write(&log, original).unwrap();
+        assert!(crate::binpatch::binary_targets(&fixture.0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(crate::binpatch::patch_install(&fixture.0).total(), 0);
+        assert_eq!(fs::read(&log).unwrap(), original);
+        assert!(!backup_path(&log).exists());
+
+        apply(&fixture.0, &log, original, b"old edit").unwrap();
+        assert_eq!(crate::binpatch::unpatch_install(&fixture.0).patched, 1);
+        assert_eq!(fs::read(&log).unwrap(), original);
+        assert!(!backup_path(&log).exists());
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_discard_the_live_recovery_record() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("test.bin");
+        fs::write(&target, b"initial").unwrap();
+        apply(&fixture.0, &target, b"initial", b"patched").unwrap();
+        let bak = backup_path(&target);
+        let record = fs::read(&bak).unwrap();
+        assert!(discard_stale(&fixture.0, &target, b"updated").is_err());
+        assert_eq!(fs::read(&bak).unwrap(), record);
+        assert!(restore(&fixture.0, &target, b"patched").unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"initial");
+    }
+
+    #[test]
+    fn failed_record_write_allows_retry_and_preserves_a_collision() {
+        let fixture = Fixture::new();
+        let bak = fixture.0.join("test.bin.ag_backup");
+        let fail = |file: &mut File| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("disk full"))
+        };
+        assert_eq!(
+            create_record(&bak, fail).unwrap_err().to_string(),
+            "disk full"
+        );
+        assert!(!bak.exists());
+        drop(create_record(&bak, |file| file.write_all(b"intact")).unwrap());
+        assert_eq!(
+            create_record(&bak, fail).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(bak).unwrap(), b"intact");
+    }
+
+    #[test]
     fn already_patched_build_with_stale_record_is_not_a_failure() {
         let fixture = Fixture::new();
         let target = fixture.0.join("agy.exe");
@@ -537,9 +614,11 @@ mod tests {
         assert_eq!(report.failed, 1);
         assert_eq!(fs::read(&target).unwrap(), b"new build with ineligible");
         assert_eq!(fs::read(&bak).unwrap(), truncated);
-        assert!(!fs::read_dir(&fixture.0)
+        assert!(!fs::read_dir(&fixture.0).unwrap().any(|entry| entry
             .unwrap()
-            .any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".stale-")));
+            .file_name()
+            .to_string_lossy()
+            .contains(".stale-")));
     }
 
     #[test]

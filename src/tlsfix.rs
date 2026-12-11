@@ -1,16 +1,8 @@
 //! The GODEBUG workaround for the TLS drops Antigravity clients report on long
 //! streaming replies.
 //!
-//! The language server and the CLI are Go programs. Go 1.24+ offers hybrid
-//! post-quantum key exchange (X25519MLKEM768) by default, which grows its
-//! ClientHello from roughly 300 bytes to about 1.5 KB. DNS relays, TUN/VPN
-//! drivers, DPI boxes and some antivirus filters split or mangle that first
-//! flight; the client then reports `local error: tls: bad record MAC` or `EOF`
-//! on `streamGenerateContent` and restarts the turn. Google's forum carries the
-//! same signature and recommends `GODEBUG=tlsmlkem=0`. `tlssecpmlkem=0` does
-//! the same for the second post-quantum curve, and `http2client=0` avoids the
-//! long-lived multiplexed connection that amplifies a single corrupted record
-//! into a whole failed turn.
+//! Go's TLS and HTTP compatibility settings can help diagnose connection
+//! failures. Neither EOF nor a record MAC error establishes the root cause.
 //!
 //! The value lives in `HKCU\Environment`, so every Antigravity process started
 //! afterwards inherits it. The previous value is recorded under
@@ -18,7 +10,11 @@
 //! changed after we wrote it is never overwritten.
 
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+
+use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 use crate::effects;
 
@@ -49,116 +45,189 @@ pub struct Status {
     pub unchanged: bool,
 }
 
+impl Status {
+    pub fn label(&self) -> &'static str {
+        match (self.active, self.owned, self.unchanged) {
+            (true, false, _) => "включено (GODEBUG задан вручную)",
+            (true, true, true) => "включено",
+            (true, true, false) => "включено (GODEBUG изменён после включения)",
+            (false, true, _) => "выключено (сохранена запись для отката GODEBUG)",
+            (false, false, _) => "выключено",
+        }
+    }
+}
+
+type EnvValue = Option<(u32, String)>;
+
+struct Record {
+    previous: EnvValue,
+    applied: String,
+}
+
+impl Record {
+    fn load(key: &Key) -> Result<Option<Self>, String> {
+        // With no ownership marker, leftover fields from an interrupted
+        // operation must never become the next restore point.
+        let Some((kind, applied)) = read_string(key, APPLIED)? else {
+            return Ok(None);
+        };
+        if kind != REG_SZ || applied.is_empty() {
+            return Err("Служебное значение GodebugApplied повреждено.".into());
+        }
+        let previous = previous_value(
+            read_string(key, PREVIOUS)?,
+            read_dword(key, PREVIOUS_TYPE)?,
+            read_dword(key, PREVIOUS_ABSENT)?,
+        )?;
+        Ok(Some(Self { previous, applied }))
+    }
+
+    fn matches(&self, current: &EnvValue) -> bool {
+        let kind = self.previous.as_ref().map_or(REG_SZ, |v| v.0);
+        current
+            .as_ref()
+            .is_some_and(|(k, s)| *k == kind && *s == self.applied)
+    }
+
+    fn require_match(&self, current: &EnvValue) -> Result<(), String> {
+        if self.matches(current) {
+            return Ok(());
+        }
+        if *current == self.previous {
+            return Err(
+                "GODEBUG уже вернулся к исходному значению. Завершите откат командой fix off."
+                    .into(),
+            );
+        }
+        Err("GODEBUG изменён после включения исправления. Текущее значение и резервная копия сохранены.".into())
+    }
+}
+
+fn previous_value(
+    previous: EnvValue,
+    kind: Option<u32>,
+    absent: Option<u32>,
+) -> Result<EnvValue, String> {
+    match (previous, kind, absent) {
+        (None, None, Some(1)) => Ok(None),
+        (Some((REG_SZ, text)), Some(kind @ (REG_SZ | REG_EXPAND_SZ)), None) => {
+            Ok(Some((kind, text)))
+        }
+        _ => Err("Запись о прежнем значении GODEBUG повреждена.".into()),
+    }
+}
+
+fn save_previous(key: &Key, current: &EnvValue) -> Result<(), String> {
+    if let Some((kind, text)) = current {
+        delete_value(key, PREVIOUS_ABSENT)?;
+        write_string(key, PREVIOUS, REG_SZ, text)?;
+        write_dword(key, PREVIOUS_TYPE, *kind)
+    } else {
+        delete_value(key, PREVIOUS)?;
+        delete_value(key, PREVIOUS_TYPE)?;
+        write_dword(key, PREVIOUS_ABSENT, 1)
+    }
+}
+
 pub fn status() -> Result<Status, String> {
     let env = Key::open(ENV_KEY, KEY_READ)?;
-    let current = read_string(&env, VALUE)?.map_or_else(String::new, |(_, text)| text);
-    let applied = Key::open(BACKUP_KEY, KEY_READ)
-        .ok()
-        .and_then(|key| read_string(&key, APPLIED).ok().flatten())
-        .map(|(_, text)| text);
+    let value = read_string(&env, VALUE)?;
+    let record = match Key::open_optional(BACKUP_KEY, KEY_READ)? {
+        Some(key) => Record::load(&key)?,
+        None => None,
+    };
+    let unchanged = record.as_ref().is_some_and(|r| r.matches(&value));
+    let current = value.map_or_else(String::new, |(_, text)| text);
     Ok(Status {
         active: has_settings(&current),
-        owned: applied.is_some(),
-        unchanged: applied.as_ref().is_some_and(|applied| *applied == current),
+        owned: record.is_some(),
+        unchanged,
         current,
     })
 }
 
 /// Merge the settings into the user-wide GODEBUG value.
 pub fn apply() -> Result<String, String> {
-    effects::check("GODEBUG", Path::new(r"HKCU\Environment")).map_err(|e| e.to_string())?;
+    let lock = ConfigLock::acquire()?;
     let env = Key::open(ENV_KEY, KEY_READ | KEY_WRITE)?;
-    let current = read_string(&env, VALUE)?.map_or_else(String::new, |(_, text)| text);
-    let backup = Key::open(BACKUP_KEY, KEY_READ | KEY_WRITE).ok();
-    let recorded = backup
-        .as_ref()
-        .and_then(|key| read_string(key, APPLIED).ok().flatten())
-        .map(|(_, text)| text);
-
-    if has_settings(&current) && recorded.is_none() {
-        // The user already set this by hand. Leave it alone: claiming
-        // ownership would make `tls off` delete a value we never wrote.
+    let current = read_string(&env, VALUE)?;
+    let text = current.as_ref().map_or("", |v| v.1.as_str());
+    let backup = Key::open_optional(BACKUP_KEY, KEY_READ | KEY_WRITE)?;
+    let recorded = match &backup {
+        Some(key) => Record::load(key)?,
+        None => None,
+    };
+    if let Some(record) = &recorded {
+        record.require_match(&current)?;
+        if has_settings(text) {
+            return Ok(format!("Исправление обрывов TLS уже включено: {text}"));
+        }
+    } else if has_settings(text) {
         return Ok("Исправление обрывов TLS уже включено (GODEBUG задан вручную).".into());
     }
-    if let Some(recorded) = &recorded {
-        if *recorded != current {
-            return Err(format!(
-                "GODEBUG изменён после включения исправления (ожидалось {recorded}). \
-                 Ничего не изменено; верните значение вручную или удалите служебные \
-                 значения в HKCU\\Software\\AntigravityUnlocker."
-            ));
-        }
-        if has_settings(&current) {
-            return Ok(format!("Исправление обрывов TLS уже включено: {current}"));
-        }
-    }
 
-    let merged = merge(&current, SETTINGS);
+    let merged = merge(text, SETTINGS);
+    let kind = current.as_ref().map_or(REG_SZ, |v| v.0);
     let backup = match backup {
         Some(key) => key,
         None => Key::create(BACKUP_KEY)?,
     };
     if recorded.is_none() {
-        // A previous attempt may have written the restore record and then
-        // failed before writing APPLIED. Keep that original record.
-        let has_previous = read_string(&backup, PREVIOUS)?.is_some()
-            || read_dword(&backup, PREVIOUS_ABSENT)?.is_some();
-        if !has_previous {
-            match read_string(&env, VALUE)? {
-                Some((kind, text)) => {
-                    write_string(&backup, PREVIOUS, REG_SZ, &text)?;
-                    write_dword(&backup, PREVIOUS_TYPE, kind)?;
-                }
-                None => write_dword(&backup, PREVIOUS_ABSENT, 1)?,
-            }
-        }
+        save_previous(&backup, &current)?;
     }
-    // Keep a user's expandable string expandable; otherwise write a plain one.
-    let kind = read_string(&env, VALUE)?.map_or(REG_SZ, |(kind, _)| kind);
-    write_string(&env, VALUE, kind, &merged)?;
+    // Commit the restore information first. If interrupted here, fix off
+    // can finish cleanup without writing over a changed environment value.
     write_string(&backup, APPLIED, REG_SZ, &merged)?;
+    let result = read_string(&env, VALUE).and_then(|latest| {
+        if latest != current {
+            return Err("GODEBUG изменён во время настройки. Новое значение сохранено.".into());
+        }
+        write_string(&env, VALUE, kind, &merged)
+    });
+    if let Err(error) = result {
+        let rollback = match recorded {
+            Some(record) => write_string(&backup, APPLIED, REG_SZ, &record.applied),
+            None => delete_value(&backup, APPLIED),
+        };
+        rollback.map_err(|e| format!("{error} Ошибка отката служебной записи: {e}"))?;
+        return Err(error);
+    }
+    drop(lock);
+    std::env::set_var(VALUE, &merged);
     broadcast_environment_change();
-    let note = if merged == current {
-        format!("Исправление обрывов TLS уже включено: {merged}")
-    } else {
-        format!(
-            "Исправление обрывов TLS включено: {merged}\n\
-             Полностью закройте Antigravity (включая языковой сервер) и запустите снова."
-        )
-    };
-    Ok(note)
+    Ok(format!(
+        "Исправление обрывов TLS включено: {merged}\n\
+         Полностью закройте Antigravity (включая языковой сервер) и запустите снова."
+    ))
 }
 
-/// Restore the GODEBUG value that existed before [`apply`].
+/// Restore the GODEBUG value that existed before apply.
 pub fn revert() -> Result<String, String> {
-    effects::check("GODEBUG", Path::new(r"HKCU\Environment")).map_err(|e| e.to_string())?;
+    let lock = ConfigLock::acquire()?;
     let env = Key::open(ENV_KEY, KEY_READ | KEY_WRITE)?;
-    let backup = Key::open(BACKUP_KEY, KEY_READ | KEY_WRITE)
-        .map_err(|_| "Исправление обрывов TLS не включалось этой утилитой.".to_string())?;
-    let Some((_, applied)) = read_string(&backup, APPLIED)? else {
-        return Err("Исправление обрывов TLS не включалось этой утилитой.".into());
-    };
-    let current = read_string(&env, VALUE)?.map_or_else(String::new, |(_, text)| text);
-    if current != applied {
-        return Err(format!(
-            "GODEBUG изменён после включения исправления (ожидалось {applied}); ничего не \
-             изменено. Верните значение вручную или удалите служебные значения в \
-             HKCU\\Software\\AntigravityUnlocker."
-        ));
+    let unowned = "Исправление обрывов TLS не включалось этой утилитой.";
+    let backup = Key::open_optional(BACKUP_KEY, KEY_READ | KEY_WRITE)?.ok_or(unowned)?;
+    let record = Record::load(&backup)?.ok_or(unowned)?;
+    let current = read_string(&env, VALUE)?;
+    if current != record.previous {
+        record.require_match(&current)?;
+        match &record.previous {
+            Some((kind, text)) => write_string(&env, VALUE, *kind, text)?,
+            None => delete_value(&env, VALUE)?,
+        }
     }
-    let absent = read_dword(&backup, PREVIOUS_ABSENT)?.is_some_and(|value| value != 0);
-    if absent {
-        delete_value(&env, VALUE)?;
-    } else {
-        let (_, previous) = read_string(&backup, PREVIOUS)?
-            .ok_or_else(|| "Запись о прежнем значении GODEBUG повреждена.".to_string())?;
-        let kind = read_dword(&backup, PREVIOUS_TYPE)?.unwrap_or(REG_SZ);
-        write_string(&env, VALUE, kind, &previous)?;
-    }
-    for name in [PREVIOUS, PREVIOUS_TYPE, PREVIOUS_ABSENT, APPLIED] {
-        delete_value(&backup, name)?;
+    // A retry after a cleanup failure must never see a committed marker
+    // alongside half-deleted restore data.
+    let cleanup = [APPLIED, PREVIOUS, PREVIOUS_TYPE, PREVIOUS_ABSENT]
+        .into_iter()
+        .try_for_each(|name| delete_value(&backup, name));
+    drop(lock);
+    match record.previous {
+        Some((_, text)) => std::env::set_var(VALUE, text),
+        None => std::env::remove_var(VALUE),
     }
     broadcast_environment_change();
+    cleanup.map_err(|e| format!("GODEBUG восстановлен. Ошибка очистки служебных значений: {e}"))?;
     Ok("Исправление обрывов TLS снято. Перезапустите Antigravity.".into())
 }
 
@@ -175,8 +244,7 @@ fn active_settings() -> String {
 fn merge(current: &str, settings: &[(&str, &str)]) -> String {
     let mut parts: Vec<String> = current
         .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
+        .filter(|part| !part.trim().is_empty())
         .filter(|part| {
             let key = part.split('=').next().unwrap_or(part).trim();
             !settings.iter().any(|(owned, _)| *owned == key)
@@ -188,18 +256,45 @@ fn merge(current: &str, settings: &[(&str, &str)]) -> String {
 }
 
 fn has_settings(current: &str) -> bool {
-    let parts: Vec<&str> = current
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    SETTINGS.iter().all(|required| {
-        let wanted = format!("{}={}", required.0, required.1);
-        parts.iter().any(|part| *part == wanted)
+    // Go's internal/godebug scans right to left without trimming names.
+    SETTINGS.iter().all(|&(key, expected)| {
+        current
+            .rsplit(',')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(name, _)| *name == key)
+            .is_some_and(|(_, value)| value == expected)
     })
 }
 
 // --- Windows registry and environment notification -------------------------
+
+// Serialize writers across copies of the console. The environment and its
+// ownership marker occupy separate registry keys.
+struct ConfigLock(OwnedHandle);
+
+impl ConfigLock {
+    fn acquire() -> Result<Self, String> {
+        effects::check("GODEBUG", Path::new(r"HKCU\Environment")).map_err(|e| e.to_string())?;
+        let name = wide(r"Global\AntigravityUnlocker.Godebug.v1");
+        let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // CreateMutexW transfers ownership of this valid handle to the caller.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        match unsafe { WaitForSingleObject(raw, 0) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+            WAIT_TIMEOUT => Err("Другое окно уже изменяет GODEBUG.".into()),
+            _ => Err(std::io::Error::last_os_error().to_string()),
+        }
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
+    }
+}
 
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
 const KEY_READ: u32 = 0x20019;
@@ -270,11 +365,18 @@ struct Key(isize);
 
 impl Key {
     fn open(sub_key: &str, access: u32) -> Result<Self, String> {
+        Self::open_optional(sub_key, access)?
+            .ok_or_else(|| format!("Раздел HKEY_CURRENT_USER\\{sub_key} отсутствует."))
+    }
+
+    fn open_optional(sub_key: &str, access: u32) -> Result<Option<Self>, String> {
         let name = wide(sub_key);
         let mut key = 0isize;
         let code = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, access, &mut key) };
         if code == ERROR_SUCCESS {
-            Ok(Self(key))
+            Ok(Some(Self(key)))
+        } else if code == ERROR_FILE_NOT_FOUND {
+            Ok(None)
         } else {
             Err(format!(
                 "Открытие HKEY_CURRENT_USER\\{sub_key}: Windows {code}."
@@ -360,14 +462,20 @@ fn read_string(key: &Key, name: &str) -> Result<Option<(u32, String)>, String> {
     if kind != REG_SZ && kind != REG_EXPAND_SZ {
         return Err("Значение GODEBUG в реестре имеет неожиданный тип.".into());
     }
-    let units: Vec<u16> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
-    let text = String::from_utf16_lossy(&units);
-    Ok(Some((kind, text.trim_end_matches('\0').to_string())))
+    let (pairs, remainder) = data.as_chunks::<2>();
+    let malformed = "Повреждённая строка UTF-16 в реестре GODEBUG.";
+    if !remainder.is_empty() {
+        return Err(malformed.into());
+    }
+    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    let units = units.strip_suffix(&[0]).unwrap_or(&units);
+    if units.contains(&0) {
+        return Err(malformed.into());
+    }
+    Ok(Some((
+        kind,
+        String::from_utf16(units).map_err(|_| malformed)?,
+    )))
 }
 
 fn read_dword(key: &Key, name: &str) -> Result<Option<u32>, String> {
@@ -495,6 +603,60 @@ mod tests {
         assert!(!has_settings("tlsmlkem=1,tlssecpmlkem=0,http2client=0"));
         assert!(!has_settings(""));
         assert!(!has_settings("tlsmlkem=00,tlssecpmlkem=0,http2client=0"));
+        assert!(!has_settings("tlsmlkem=0,tlssecpmlkem=0, http2client=0"));
+        assert!(!has_settings(&format!(
+            "{},http2client=1",
+            active_settings()
+        )));
+        assert!(has_settings(&format!(
+            "http2client=1,{}",
+            active_settings()
+        )));
+    }
+
+    #[test]
+    fn invalid_or_contradictory_restore_values_are_rejected() {
+        let empty = Some((REG_SZ, String::new()));
+        assert_eq!(previous_value(None, None, Some(1)).unwrap(), None);
+        assert_eq!(
+            previous_value(empty.clone(), Some(REG_EXPAND_SZ), None).unwrap(),
+            Some((REG_EXPAND_SZ, String::new()))
+        );
+        assert!(previous_value(None, None, None).is_err());
+        assert!(previous_value(None, None, Some(0)).is_err());
+        assert!(previous_value(empty.clone(), Some(REG_DWORD), None).is_err());
+        assert!(previous_value(empty.clone(), None, None).is_err());
+        assert!(previous_value(empty, Some(REG_SZ), Some(1)).is_err());
+    }
+
+    #[test]
+    fn the_restore_guard_checks_presence_text_and_registry_type() {
+        let record = Record {
+            previous: Some((REG_EXPAND_SZ, "gctrace=1".into())),
+            applied: format!("gctrace=1,{}", active_settings()),
+        };
+        assert!(record
+            .require_match(&Some((REG_EXPAND_SZ, record.applied.clone())))
+            .is_ok());
+        assert!(record
+            .require_match(&Some((REG_SZ, record.applied.clone())))
+            .is_err());
+        assert!(record
+            .require_match(&Some((REG_EXPAND_SZ, "new".into())))
+            .is_err());
+        assert!(record.require_match(&None).is_err());
+        assert!(record
+            .require_match(&record.previous)
+            .unwrap_err()
+            .contains("fix off"));
+    }
+
+    #[test]
+    fn preview_blocks_tls_writes_before_opening_the_registry() {
+        effects::read_only(|| {
+            assert!(apply().unwrap_err().contains("запрещено"));
+            assert!(revert().unwrap_err().contains("запрещено"));
+        });
     }
 
     #[test]

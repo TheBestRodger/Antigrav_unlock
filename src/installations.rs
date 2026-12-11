@@ -160,7 +160,9 @@ fn identify(fs: &impl FsRead, root: &Path, only: bool) -> io::Result<Option<&'st
             },
         ));
     }
-    if kind("agy.exe")? == Some(EntryKind::File) {
+    // A standalone CLI can lose its only installation marker in an update.
+    // Surface its orphaned record even if another installation is still valid.
+    if target_present(fs, root, &root.join("agy.exe"))? {
         if !only && root.ends_with(".gemini/bin") {
             if let Some(home) = fs.env("USERPROFILE").map(PathBuf::from) {
                 for editor in [

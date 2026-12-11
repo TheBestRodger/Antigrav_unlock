@@ -4,21 +4,22 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Regional refusal reported by the language server.
 const REGION_400: &str = "user location is not supported";
 
 /// Match the reason field once. The plain-text summary may repeat the same error.
-const REGION_403: &str = "\"reason\": \"unsupported_location\"";
+static REGION_403: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(r#"(?i-u)"reason"\s*:\s*"unsupported_location""#).unwrap()
+});
 
 /// A streamed answer is recorded when both the generation call and response ID are present.
 const ANSWER_CALL: &str = "streamgeneratecontent";
 const ANSWER_ID: &str = "responseid:";
 
-/// A connection dropped below the model API: TLS records the client could not
-/// verify, or a stream the peer closed early. On Antigravity these usually mean
-/// a proxy, TUN driver or DPI box mangled the post-quantum ClientHello.
+/// A TLS or stream error is a symptom. The log does not establish its cause.
 const TRANSPORT_ERRORS: &[&str] = &[
     "tls: bad record mac",
     ": eof",
@@ -53,10 +54,7 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
 /// because the log is a stream of glog lines that a partial last line may cut
 /// anywhere, and a UTF-8 boundary is not something worth failing on.
 fn count_refusals(buf: &[u8]) -> usize {
-    [REGION_400, REGION_403]
-        .iter()
-        .map(|n| count_needle(buf, n.as_bytes()))
-        .sum()
+    count_needle(buf, REGION_400.as_bytes()) + REGION_403.find_iter(buf).count()
 }
 
 fn count_needle(buf: &[u8], needle: &[u8]) -> usize {
@@ -287,23 +285,39 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> std::i
     };
     for path in paths {
         let text = tail(path, HISTORY_TAIL)?;
-        for line in text.lines() {
-            let refusals = count_refusals(line.as_bytes());
+        let mut entry = None;
+        for (index, line) in text.lines().enumerate() {
+            if let Some(at) = parse_stamp(line) {
+                entry = age_secs(at, now)
+                    .map(|seconds| Duration::from_secs(u64::from(seconds)))
+                    .filter(|ago| *ago <= horizon)
+                    .map(|ago| (index, ago));
+            }
+            let Some((start, ago)) = entry else { continue };
+            // Pretty-printed 403 bodies put the reason on a continuation
+            // line. Do not assign arbitrary unstamped text to this entry.
+            if index - start >= BODY_STAMP_LINES {
+                continue;
+            }
+            let refusals = if index == start {
+                count_refusals(line.as_bytes())
+            } else {
+                REGION_403.find_iter(line.as_bytes()).count()
+            };
+            if refusals > 0 {
+                bump(&mut out.refused, ago, refusals);
+                if ago <= recent {
+                    bump(&mut out.refused_recent, ago, refusals);
+                }
+            }
+            if index != start {
+                continue;
+            }
             let answered = is_answer(line.as_bytes());
             let overloaded = is_overload(line.as_bytes());
             let server_error = overloaded || contains_ci(line.as_bytes(), SERVER_500.as_bytes());
             let unauthorized = contains_ci(line.as_bytes(), UNAUTH_401.as_bytes());
             let transport = is_transport_error(line.as_bytes());
-            if refusals == 0 && !answered && !server_error && !unauthorized && !transport {
-                continue;
-            }
-            let Some(ago) = parse_stamp(line).and_then(|at| age_secs(at, now)) else {
-                continue;
-            };
-            let ago = Duration::from_secs(ago as u64);
-            if ago > horizon {
-                continue;
-            }
             if server_error {
                 bump(&mut out.server_errors, ago, 1);
             }
@@ -330,12 +344,6 @@ pub fn history(paths: &[PathBuf], recent: Duration, horizon: Duration) -> std::i
                 bump(&mut out.transport, ago, 1);
                 if ago <= recent {
                     bump(&mut out.transport_recent, ago, 1);
-                }
-            }
-            if refusals > 0 {
-                bump(&mut out.refused, ago, refusals);
-                if ago <= recent {
-                    bump(&mut out.refused_recent, ago, refusals);
                 }
             }
             if answered {
@@ -408,9 +416,8 @@ const VERIFY_REASON: &[u8] = b"VALIDATION_REQUIRED";
 /// Google pretty-prints the body, and `details` holds a handful of short
 /// entries; a few kilobytes covers it without reaching a neighbouring error.
 const VERIFY_REACH: usize = 4096;
-/// How many lines back from the link its entry's stamp is looked for: the body
-/// spans lines of its own, and only the line that opens the entry is stamped.
-const VERIFY_STAMP_LINES: usize = 200;
+/// Bound the distance between a multiline error body and its opening stamp.
+const BODY_STAMP_LINES: usize = 200;
 
 /// The newest verification demand in `text` inside `horizon`.
 ///
@@ -627,7 +634,7 @@ fn stamp_before(text: &str, pos: usize) -> Option<(u16, u16, u32)> {
     let line_end = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
     text[..line_end]
         .rsplit('\n')
-        .take(VERIFY_STAMP_LINES)
+        .take(BODY_STAMP_LINES)
         .find_map(parse_stamp)
 }
 

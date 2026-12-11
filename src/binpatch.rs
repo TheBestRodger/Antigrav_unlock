@@ -91,6 +91,10 @@ fn contains(data: &[u8], needle: &[u8]) -> bool {
 }
 
 pub fn binary_targets_with(fs: &impl FsRead, root: &Path) -> io::Result<Vec<PathBuf>> {
+    collect_targets(fs, root, false)
+}
+
+fn collect_targets(fs: &impl FsRead, root: &Path, restore: bool) -> io::Result<Vec<PathBuf>> {
     let mut targets = Vec::new();
     for name in ["agy.exe", "agy"] {
         let p = root.join(name);
@@ -116,10 +120,19 @@ pub fn binary_targets_with(fs: &impl FsRead, root: &Path) -> io::Result<Vec<Path
                 continue;
             }
             let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".ag_backup")
-                && !lower.ends_with(".agtmp")
-                && checked_kind(fs, root, &path)? == Some(EntryKind::File)
+            if lower.ends_with(".ag_backup") || lower.ends_with(".agtmp") {
+                continue;
+            }
+            // A shared prefix also matches logs, manifests and debug files.
+            // Keep rollback available for files touched by older versions.
+            let executable = path.extension().is_none() || lower.ends_with(".exe");
+            if !executable
+                && (!restore
+                    || checked_kind(fs, root, &crate::recovery::backup_path(&path))?.is_none())
             {
+                continue;
+            }
+            if checked_kind(fs, root, &path)? == Some(EntryKind::File) {
                 targets.push(path);
             }
         }
@@ -181,7 +194,7 @@ fn apply(inst: &Path, path: &Path, revert: bool) -> Result<Change, String> {
 
 fn run(inst: &Path, revert: bool) -> Report {
     let mut report = Report::default();
-    let targets = match binary_targets(inst) {
+    let targets = match collect_targets(&NativeFs, inst, revert) {
         Ok(targets) => targets,
         Err(e) => {
             report.failed += 1;
