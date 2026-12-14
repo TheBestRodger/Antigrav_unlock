@@ -28,9 +28,13 @@ mod modelcheck;
 #[cfg(windows)]
 mod preview;
 #[cfg(windows)]
+mod proxy;
+#[cfg(windows)]
 mod recovery;
 #[cfg(windows)]
 mod tlsfix;
+#[cfg(windows)]
+mod user_env;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
@@ -89,6 +93,9 @@ fn execute(command: cli::Command) -> u8 {
         FixStatus => fix_status_cmd(),
         FixOn => tls_change(true),
         FixOff => tls_change(false),
+        ProxyStatus => proxy_result(proxy::status()),
+        ProxyOn => proxy_result(proxy::set_enabled(true)),
+        ProxyOff => proxy_result(proxy::set_enabled(false)),
         Help | Version | Preview => unreachable!("handled by CLI"),
     }
 }
@@ -105,7 +112,9 @@ fn menu() -> u8 {
         println!("Antigravity Unlocker {VERSION}");
         println!("  1. Разблокировать Antigravity (патч клиента)");
         println!("  2. Включить DNS-маршрут для РФ (нужен администратор)");
-        println!("  3. Разблокировать полностью (патч клиента + DNS + исправление TLS, нужен администратор)");
+        println!(
+            "  3. Разблокировать полностью (клиент + DNS + TLS + NO_PROXY, нужен администратор)"
+        );
         println!("  4. Проверить состояние");
         println!("  5. Откатить патч клиента");
         println!("  6. Выключить DNS-маршрут");
@@ -116,6 +125,8 @@ fn menu() -> u8 {
         println!(" 11. Проверить длинный поток на текущей модели");
         println!(" 12. Включить исправление обрывов TLS (GODEBUG)");
         println!(" 13. Снять исправление TLS");
+        println!(" 14. Добавить домены Antigravity в исключения прокси (NO_PROXY)");
+        println!(" 15. Восстановить прежние исключения прокси (NO_PROXY)");
         println!("  0. Выход");
         print!("Выбор: ");
         let _ = io::stdout().flush();
@@ -189,6 +200,10 @@ fn menu() -> u8 {
                 tls_change(false);
                 press_enter();
             }
+            "14" | "15" => {
+                proxy_result(proxy::set_enabled(line.trim() == "14"));
+                press_enter();
+            }
             "0" | "q" | "exit" => {
                 println!("Выход.");
                 return 0;
@@ -241,6 +256,7 @@ fn status_cmd(with_installs: bool) -> u8 {
         local,
         dns_route::status(),
         tlsfix::status(),
+        with_installs.then(proxy::status),
         &mut io::stdout(),
         &mut io::stderr(),
     )
@@ -255,6 +271,7 @@ fn status_summary(
     local: io::Result<()>,
     dns: Result<dns_route::RouteState, String>,
     tls: Result<tlsfix::Status, String>,
+    proxy: Option<Result<String, String>>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> io::Result<u8> {
@@ -285,6 +302,14 @@ fn status_summary(
             writeln!(err, "Не удалось проверить исправление TLS: {e}")?;
             code = 1;
         }
+    }
+    match proxy {
+        Some(Ok(message)) => writeln!(out, "{message}")?,
+        Some(Err(e)) => {
+            writeln!(err, "Не удалось проверить NO_PROXY: {e}")?;
+            code = 1;
+        }
+        None => {}
     }
     Ok(code)
 }
@@ -409,21 +434,40 @@ fn unlock_cmd(admin: bool, mut run: impl FnMut(cli::Command) -> u8) -> u8 {
         return 1;
     }
     if run(cli::Command::Patch) != 0 {
-        eprintln!("Ошибка изменения файлов клиента. Настройка DNS и GODEBUG пропущена.");
+        eprintln!("Ошибка изменения файлов клиента. Настройка DNS, GODEBUG и NO_PROXY пропущена.");
         return 1;
     }
     if run(cli::Command::DnsOn) != 0 {
         eprintln!(
-            "Ошибка настройки DNS. Изменения клиента сохранены. Настройка GODEBUG пропущена."
+            "Ошибка настройки DNS. Изменения клиента сохранены. Настройка GODEBUG и NO_PROXY пропущена."
         );
         return 1;
     }
     if run(cli::Command::FixOn) != 0 {
-        eprintln!("Ошибка настройки GODEBUG. Изменения клиента и DNS сохранены.");
+        eprintln!("Ошибка настройки GODEBUG. Изменения клиента и DNS сохранены. Настройка NO_PROXY пропущена.");
         return 1;
     }
-    println!("Изменения клиента, DNS и исправление TLS применены.");
+    if run(cli::Command::ProxyOn) != 0 {
+        eprintln!("Ошибка настройки NO_PROXY. Изменения клиента, DNS и GODEBUG сохранены.");
+        return 1;
+    }
+    println!("Настройка клиента, DNS, GODEBUG и NO_PROXY завершена.");
     0
+}
+
+#[cfg(windows)]
+fn proxy_result(result: Result<String, String>) -> u8 {
+    match result {
+        Ok(note) => {
+            println!("{note}");
+            println!("  Домены Antigravity: {}", proxy::DOMAINS.join(", "));
+            0
+        }
+        Err(e) => {
+            eprintln!("Исключения NO_PROXY: {e}");
+            1
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -124,13 +124,14 @@ fn check_respects_the_installation_scope_and_rejects_linked_clients() {
 
 #[test]
 fn unlock_stops_before_unavailable_or_failed_steps_can_cause_more_changes() {
-    use crate::cli::Command::{DnsOn, FixOn, Patch};
+    use crate::cli::Command::{DnsOn, FixOn, Patch, ProxyOn};
     assert_eq!(crate::unlock_cmd(false, |_| panic!("unexpected change")), 1);
     for (failure, expected) in [
         (Some(Patch), vec![Patch]),
         (Some(DnsOn), vec![Patch, DnsOn]),
         (Some(FixOn), vec![Patch, DnsOn, FixOn]),
-        (None, vec![Patch, DnsOn, FixOn]),
+        (Some(ProxyOn), vec![Patch, DnsOn, FixOn, ProxyOn]),
+        (None, vec![Patch, DnsOn, FixOn, ProxyOn]),
     ] {
         let mut steps = vec![];
         let code = crate::unlock_cmd(true, |step| {
@@ -143,9 +144,43 @@ fn unlock_stops_before_unavailable_or_failed_steps_can_cause_more_changes() {
 }
 
 #[test]
+fn proxy_commands_are_explicit_and_default_to_read_only_status() {
+    use crate::cli::Command::{ProxyOff, ProxyOn, ProxyStatus};
+    for (args, expected) in [
+        ("proxy", ProxyStatus),
+        ("proxy status", ProxyStatus),
+        ("proxy on", ProxyOn),
+        ("proxy off", ProxyOff),
+    ] {
+        let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+        let code = crate::cli::run(
+            &args,
+            false,
+            &Fixture::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            |cmd| {
+                assert_eq!(cmd, expected);
+                42
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 42);
+    }
+}
+
+#[test]
 fn invalid_arguments_and_help_never_enter_a_system_handler() {
     for cmd in [
-        "unpatch", "revert", "unlock", "dns on", "dns off", "elevate", "status",
+        "unpatch",
+        "revert",
+        "unlock",
+        "dns on",
+        "dns off",
+        "elevate",
+        "status",
+        "proxy on",
+        "proxy off",
     ] {
         assert!(dispatch(&Fixture::new(), &format!("{cmd} --dry-run"), 2)
             .1
@@ -156,11 +191,14 @@ fn invalid_arguments_and_help_never_enter_a_system_handler() {
         "patch --unknown",
         "patch --dry-run extra",
         "dns off --help bad",
+        "proxy enable",
+        "proxy on extra",
     ] {
         assert!(!dispatch(&Fixture::new(), cmd, 2).1.is_empty());
     }
     for cmd in [
         "dns off --help",
+        "proxy on --help",
         "patch --help",
         "--help patch",
         "unlock -h",
@@ -219,6 +257,7 @@ fn configuration_state_and_dns_read_failure_have_distinct_output_and_exit_codes(
                     owned: false,
                     unchanged: false,
                 }),
+                Some(Ok("NO_PROXY для Antigravity".to_owned())),
                 &mut out,
                 &mut err
             )
@@ -226,6 +265,7 @@ fn configuration_state_and_dns_read_failure_have_distinct_output_and_exit_codes(
             code
         );
         let expected = if code == 0 { &out } else { &err };
+        assert!(String::from_utf8_lossy(&out).contains("NO_PROXY"));
         assert!(String::from_utf8(expected.clone())
             .unwrap()
             .contains(message));

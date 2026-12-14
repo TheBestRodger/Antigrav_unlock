@@ -20,6 +20,9 @@ pub enum Command {
     FixStatus,
     FixOn,
     FixOff,
+    ProxyStatus,
+    ProxyOn,
+    ProxyOff,
 }
 
 fn parse(args: &[String], interactive: bool) -> Result<Command, String> {
@@ -67,6 +70,9 @@ fn parse(args: &[String], interactive: bool) -> Result<Command, String> {
         ["fix"] | ["fix", "on"] | ["tls", "on"] => FixOn,
         ["fix", "off"] | ["tls", "off"] => FixOff,
         ["fix", "status"] | ["tls"] | ["tls", "status"] => FixStatus,
+        ["proxy"] | ["proxy", "status"] => ProxyStatus,
+        ["proxy", "on"] => ProxyOn,
+        ["proxy", "off"] => ProxyOff,
         _ => {
             return Err(format!(
                 "Неизвестная команда или аргумент: {}. См. --help.",
@@ -81,12 +87,12 @@ const HELP: &str = "\
 Использование: antigravity-unlock.exe [команда]
 
   menu              открыть меню в текущем терминале
-  status            показать найденные установки и состояние DNS
+  status            показать установки, DNS, GODEBUG и NO_PROXY
   logs              диагностика локального журнала
   patch --dry-run   показать предполагаемые изменения файлов
   patch             применить изменения клиента
   unpatch, revert   восстановить файлы из проверенных копий
-  unlock            изменить клиент, DNS и GODEBUG (нужен администратор)
+  unlock            настроить клиент, DNS, GODEBUG и NO_PROXY (нужен администратор)
   dns status        прочитать состояние маршрута
   dns on, dns off   изменить маршрут (нужен администратор)
   check             проверить текущую модель и список доступных моделей
@@ -95,6 +101,9 @@ const HELP: &str = "\
   fix, fix on       включить исправление обрывов TLS (GODEBUG)
   fix off           снять исправление TLS
   fix status        показать состояние исправления TLS
+  proxy status      проверить исключения NO_PROXY для Antigravity
+  proxy on          добавить три домена в NO_PROXY текущего пользователя
+  proxy off         восстановить прежнее значение NO_PROXY
   elevate           запросить повышение прав для нового окна
   --version         вывести версию
   --help            показать справку

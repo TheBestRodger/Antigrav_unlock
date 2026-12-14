@@ -159,7 +159,9 @@ pub fn run(all: bool, stress: bool) -> u8 {
          перегрузка или лимит — {capacity}."
     );
     if transport > 0 {
-        println!("Проверьте соединение и настройки TLS (fix status). Команда fix меняет GODEBUG для всего профиля.");
+        println!(
+            "Проверьте соединение, исключения прокси (proxy status) и настройки TLS (fix status)."
+        );
     }
     if capacity > 0 {
         println!("Перегрузка: выберите другую модель или повторите проверку позже.");
@@ -188,22 +190,17 @@ pub(crate) fn find_agy(fs: &impl installations::FsRead) -> Result<PathBuf, Strin
 }
 
 fn list_models(agy: &Path) -> Result<Vec<Model>, String> {
-    let mut command = Command::new(agy);
+    let mut command = agy_command(agy);
     command.arg("models");
-    use_user_godebug(&mut command);
     let output = run_with_timeout(command, LIST_TIMEOUT)?;
+    if !output.status.success() {
+        return Err(model_list_error(&output));
+    }
     let text = if output.stdout.trim().is_empty() {
         output.stderr.trim().to_string()
     } else {
         output.stdout
     };
-    if !output.status.success() {
-        return Err(format!(
-            "CLI завершился с ошибкой ({}): {}",
-            output.status,
-            one_line(&text)
-        ));
-    }
     let models = parse_models(&text);
     if models.is_empty() {
         return Err(format!(
@@ -212,6 +209,25 @@ fn list_models(agy: &Path) -> Result<Vec<Model>, String> {
         ));
     }
     Ok(models)
+}
+
+fn model_list_error(output: &Output) -> String {
+    // agy can print progress to stdout and the eligibility error to stderr.
+    let mut lines = output.stderr.lines().chain(output.stdout.lines());
+    if lines
+        .clone()
+        .any(|line| line.contains("loadCodeAssist") && line.contains("EOF"))
+    {
+        return "Обрыв соединения с loadCodeAssist (EOF). Проверьте исключения прокси командой proxy status.".into();
+    }
+    let detail = lines
+        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with("Fetching"))
+        .unwrap_or("нет описания ошибки");
+    format!(
+        "CLI завершился с ошибкой ({}): {}",
+        output.status,
+        explain(detail)
+    )
 }
 
 fn parse_models(text: &str) -> Vec<Model> {
@@ -257,7 +273,7 @@ fn check_model(
     cli_limit: &str,
     limit: Duration,
 ) -> Result<(Duration, usize), String> {
-    let mut command = Command::new(agy);
+    let mut command = agy_command(agy);
     command.args([
         "--model",
         &model.id,
@@ -266,7 +282,6 @@ fn check_model(
         "json",
         &format!("--print-timeout={cli_limit}"),
     ]);
-    use_user_godebug(&mut command);
     let started = Instant::now();
     let output = run_with_timeout(command, limit)?;
     response_length(&output).map(|chars| (started.elapsed(), chars))
@@ -313,17 +328,18 @@ fn result_object(text: &str) -> Option<Value> {
     parse(text).or_else(|| text.lines().rev().map(str::trim).find_map(parse))
 }
 
-/// A check run from a stale shell must still see the user-wide fix that
-/// Antigravity itself inherits. Only fill the variable when the shell has none.
-fn use_user_godebug(command: &mut Command) {
-    if std::env::var_os("GODEBUG").is_some() {
-        return;
-    }
-    if let Ok(status) = crate::tlsfix::status() {
-        if !status.current.is_empty() {
-            command.env("GODEBUG", status.current);
+/// Both model discovery and generation can run from a stale terminal.
+fn agy_command(agy: &Path) -> Command {
+    let mut command = Command::new(agy);
+    crate::proxy::configure_child(&mut command);
+    if std::env::var_os("GODEBUG").is_none() {
+        if let Ok(status) = crate::tlsfix::status() {
+            if !status.current.is_empty() {
+                command.env("GODEBUG", status.current);
+            }
         }
     }
+    command
 }
 
 /// Turn the transport errors users actually see into one short phrase.
@@ -540,6 +556,26 @@ fn new_bytes(path: &Path, previous: u64, length: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eligibility_eof_is_reported_instead_of_progress_text() {
+        use std::os::windows::process::ExitStatusExt;
+        let error = "Error: Eligibility check failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": EOF";
+        for split in [true, false] {
+            let mut output = Output {
+                status: ExitStatus::from_raw(1),
+                stdout: "Fetching available models...\n".into(),
+                stderr: String::new(),
+            };
+            if split {
+                output.stderr.push_str(error);
+            } else {
+                output.stdout.push_str(error);
+            }
+            let detail = model_list_error(&output);
+            assert!(detail.contains("EOF") && detail.contains("proxy status"));
+        }
+    }
 
     #[test]
     fn model_list_is_read_from_tab_separated_lines() {
